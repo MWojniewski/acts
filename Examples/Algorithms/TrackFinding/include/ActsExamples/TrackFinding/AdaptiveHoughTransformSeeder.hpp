@@ -143,22 +143,6 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
 
   using LineFunctor = ExplorationOptions::LineFunctor;
 
-  /// @brief  remove indices pointing to measurements that do not cross this section
-  /// @tparam measurement_t - measurements type
-  /// @param section - section to update
-  /// @param measurements - measurements vector
-  /// @param lineFunctor - line definition
-  template <typename measurement_t>
-  void updateSection(Acts::Experimental::HoughAccumulatorSection &section,
-                     const std::vector<measurement_t> &measurements,
-                     const LineFunctor &lineFunctor) const {
-    std::erase_if(section.indices(), [lineFunctor, &measurements,
-                                      &section](unsigned index) {
-      const PreprocessedMeasurement &m = measurements[index];
-      return !section.isLineInside(std::bind_front(lineFunctor, std::cref(m)));
-    });
-  }
-
   /// Construct the seeding algorithm.
   ///
   /// @param cfg is the algorithm configuration
@@ -234,7 +218,6 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
       std::span<const float> checkPoints,
       const std::vector<PreprocessedMeasurement> &measurements,
       const LineFunctor &lineFunctor, float maxSpread,
-      std::unordered_set<std::vector<unsigned>, VectorHash> &uniqueClusters,
       std::vector<Phase1Candidate> &output) const;
 
   /// @brief process candidates from Phase 1 in z - cot(theta) space

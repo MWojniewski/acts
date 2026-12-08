@@ -314,11 +314,11 @@ struct HoughExplorationOptions {
 
   /// expand in x direction (default by 10%) if Expand
   /// Decision is made
-  float expandX = 1.1f;
+  float expandX = 1.05f;
 
   /// expand in y direction (default by 10%) if Expand
   /// Decision is made
-  float expandY = 1.1f;
+  float expandY = 1.0f;
 
   /// @brief functional, that given measurement and argument in HT space x return y
   using LineFunctor = std::function<float(const Measurement &, float)>;

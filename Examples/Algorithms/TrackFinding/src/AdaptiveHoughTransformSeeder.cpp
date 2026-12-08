@@ -11,9 +11,11 @@
 #include "Acts/Utilities/ScopedTimer.hpp"
 #include "ActsExamples/EventData/SpacePoint.hpp"
 #include "ActsExamples/Framework/AlgorithmContext.hpp"
+#include <chrono>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <numeric>
@@ -56,80 +58,69 @@ constexpr unsigned int cotThetaSplitWidthIndex = 5;
 
 ProcessCode AdaptiveHoughTransformSeeder::execute(
     const AlgorithmContext &ctx) const {
+  using Clock = std::chrono::steady_clock;
+  auto ms = [](Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+
+  std::vector<unsigned> sizes;
+
+  const auto t0 = Clock::now();
   const SpacePointContainer &spacePoints = m_inputSpacePoints(ctx);
 
-  ACTS_VERBOSE("Starting maxDivision value: " << m_cfg.maxDivision);
-  // get inputs
   std::vector<PreprocessedMeasurement> measurements;
   preparePreprocessedMeasurements(spacePoints, measurements);
+  sizes.push_back(measurements.size());
+  const auto t1 = Clock::now();
 
-  // prepare initial stack
   std::vector<Acts::Experimental::HoughAccumulatorSection> stack1;
   fillStackPhiSplit(stack1, measurements);
+  const auto t2 = Clock::now();
+  sizes.push_back(stack1.size());
 
-  // split into regions in z_vertex cot theta, there is a lot of duplication and
-  // it can be optimized better in the future
   for (auto &section : stack1) {
     section.updateDimensions(2.0f * m_cfg.zRange, 2.0f * m_cfg.cotThetaRange,
                              -m_cfg.zRange, -m_cfg.cotThetaRange);
   }
   std::vector<Acts::Experimental::HoughAccumulatorSection> stack2;
-  {
-    Acts::ScopedTimer st("splitInZCotTheta", logger());
-    processStackZCotThetaSplit(stack1, stack2, measurements);
-    if (m_cfg.doSecondPhase) {
-      for (Acts::Experimental::HoughAccumulatorSection &section : stack2) {
-        section.setHistory(zSplitMinIndex, section.xBegin());
-        section.setHistory(zSplitWidthIndex, section.xSize());
-        section.setHistory(cotThetaSplitMinIndex, section.yBegin());
-        section.setHistory(cotThetaSplitWidthIndex, section.ySize());
-      }
+  processStackZCotThetaSplit(stack1, stack2, measurements);
+  sizes.push_back(stack2.size());
+  if (m_cfg.doSecondPhase) {
+    for (auto &section : stack2) {
+      section.setHistory(zSplitMinIndex, section.xBegin());
+      section.setHistory(zSplitWidthIndex, section.xSize());
+      section.setHistory(cotThetaSplitMinIndex, section.yBegin());
+      section.setHistory(cotThetaSplitWidthIndex, section.ySize());
     }
   }
-  ACTS_DEBUG("past StackZCotThetaSplit stack1 size "
-             << stack1.size() << " stack2 size " << stack2.size());
+  const auto t3 = Clock::now();
+
   for (auto &section : stack2) {
-    ACTS_DEBUG("Post z_vertex cot theta regions "
-               << section.count() << " for region starting from "
-               << section.xBegin() << " " << section.yBegin());
-    // now need to change search space into phi - q/pT, section covers phi range
-    // from initial splitting (therefore needed history)
     section.updateDimensions(
         section.history(phiSplitWidthIndex), 2.0f * m_cfg.qOverPtMin,
         section.history(phiSplitMinIndex), -m_cfg.qOverPtMin);
     section.setDivisionLevel(0);
   }
-  {
-    Acts::ScopedTimer st("processQOverPtPhi", logger());
-    processStackQOverPtPhi(stack2, stack1, measurements);
-  }
-  ACTS_DEBUG("past StackQOverPtPhi stack1 size "
-             << stack1.size() << " stack2 size " << stack2.size());
+
+  processStackQOverPtPhi(stack2, stack1, measurements);
+  const auto t4 = Clock::now();
+
+  sizes.push_back(stack1.size());
 
   std::vector<Phase1Candidate> phase1Candidates;
-  {
-    Acts::ScopedTimer st("SlidingWindowQPtPhi", logger());
-    processQOverPtPhiSlidingWindow(stack1, phase1Candidates, measurements);
-    ACTS_DEBUG("Sliding Window Q/pT-Phi generated " << phase1Candidates.size()
-                                                    << " candidates.");
-  }
+  processQOverPtPhiSlidingWindow(stack1, phase1Candidates, measurements);
 
-  // additional stack for smaller structure as HoughAccumulatorSection is no
-  // longer needed
+  sizes.push_back(phase1Candidates.size());
+
+  const auto t5 = Clock::now();
+
   std::vector<SeedCandidate> stack3;
-
-  // do scan in z_vertex - cot theta
   if (m_cfg.doSecondPhase) {
-    Acts::ScopedTimer st("secondPhase", logger());
-
     processStackZCotTheta(phase1Candidates, stack3, measurements);
-    ACTS_DEBUG("past StackZCotTheta phase1Candidates size "
-               << phase1Candidates.size() << " stack3 size " << stack3.size());
   }
+  const auto t6 = Clock::now();
 
-  // vector for selected candidates with or without second phase
   std::vector<SeedCandidate> selectedCandidates;
-
   if (m_cfg.doSecondPhase) {
     selectedCandidates = std::move(stack3);
   } else {
@@ -139,18 +130,28 @@ ProcessCode AdaptiveHoughTransformSeeder::execute(
           {{candidate.indices[0], candidate.indices[1], candidate.indices[2]}});
     }
   }
-
-  Acts::ScopedTimer st("seedsMaking", logger());
-
-  // post solutions
+  sizes.push_back(selectedCandidates.size());
   SeedContainer seeds;
   seeds.assignSpacePointContainer(spacePoints);
   seeds.reserve(selectedCandidates.size());
-
-  ACTS_VERBOSE("Number of solutions " << selectedCandidates.size());
   makeSeeds(seeds, selectedCandidates, measurements);
+  sizes.push_back(seeds.size());
+  const auto t7 = Clock::now();
 
   m_outputSeeds(ctx, std::move(seeds));
+
+  ACTS_INFO("AHT_BENCH," << ctx.eventNumber << ","
+            << ms(t0, t1) << ","   // prep
+            << ms(t1, t2) << ","   // phiSplit
+            << ms(t2, t3) << ","   // zCotSplit
+            << ms(t3, t4) << ","   // qOverPtPhi_tree
+            << ms(t4, t5) << ","   // slidingWindow_phase1
+            << ms(t5, t6) << ","   // slidingWindow_phase2
+            << ms(t6, t7) << ","   // makeSeeds
+            << ms(t0, t7));        // total_AHT
+  ACTS_INFO("AHT_SIZES," << ctx.eventNumber << "," << sizes[0] << ","
+            << sizes[1] << "," << sizes[2] << "," << sizes[3] << ","
+            << sizes[4] << "," << sizes[5] << "," << sizes[6]);
 
   return ProcessCode::SUCCESS;
 }
@@ -185,28 +186,69 @@ void AdaptiveHoughTransformSeeder::preparePreprocessedMeasurements(
 void AdaptiveHoughTransformSeeder::fillStackPhiSplit(
     std::vector<Acts::Experimental::HoughAccumulatorSection> &stack,
     const std::vector<PreprocessedMeasurement> &measurements) const {
-  Acts::ScopedTimer st("splitInQuadrants", logger());
+  //Acts::ScopedTimer st("splitInQuadrants", logger());
   const int nSplits = 215;
   const auto wedgeWidth = static_cast<float>(2.0 * std::numbers::pi / nSplits);
+  constexpr float wedgeOverlap = 1.05f;
 
+  // Create the empty phi wedges.
+  stack.reserve(nSplits);
   for (int phiIndex = 0; phiIndex < nSplits; phiIndex++) {
     const auto startPhi = static_cast<float>(
         wedgeWidth * static_cast<float>(phiIndex) - std::numbers::pi);
-    stack.emplace_back(1.05f * wedgeWidth, 2.0f * m_cfg.qOverPtMin, startPhi,
-                       -m_cfg.qOverPtMin);
-    stack.back().indices().resize(measurements.size());
-    std::iota(std::begin(stack.back().indices()),
-              std::end(stack.back().indices()), 0);
+    stack.emplace_back(wedgeOverlap * wedgeWidth, 2.0f * m_cfg.qOverPtMin,
+                       startPhi, -m_cfg.qOverPtMin);
     stack.back().setHistory(phiSplitMinIndex, startPhi);
     stack.back().setHistory(phiSplitWidthIndex, wedgeWidth);
+  }
 
-    updateSection(stack.back(), measurements, m_qOverPtPhiLineParams);
-    ACTS_DEBUG("Initial split " << stack.back().count()
-                                << " for region starting from " << startPhi);
-    for (unsigned index : stack.back().indices()) {
+  // Assign measurements to wedges analytically. The line
+  //   y(x) = invr * inverseA * (x - phi)
+  // is monotone and, the wedge y-range [-qOverPtMin, qOverPtMin] being
+  // symmetric, stays inside it exactly on the x-interval
+  //   [phi - qOverPtMin / |invr * inverseA|,
+  //    phi + qOverPtMin / |invr * inverseA|]
+  // regardless of the slope sign, so a measurement belongs to every wedge
+  // whose x-range
+  //   [j * width - pi, j * width - pi + overlap * width]
+  // intersects this interval, which yields the covered wedge range directly.
+  // This avoids evaluating the line functor for every (measurement, wedge)
+  // pair; only the two edge wedges are re-checked with the exact isLineInside
+  // test to absorb float rounding of the stored section bounds.
+  const double qOverPtMax = static_cast<double>(m_cfg.qOverPtMin);
+  const double width = static_cast<double>(wedgeWidth);
+  const double overlap = static_cast<double>(wedgeOverlap);
+  for (unsigned index = 0; index < measurements.size(); ++index) {
+    const PreprocessedMeasurement &m = measurements[index];
+    const double halfSpan =
+        std::abs(qOverPtMax / (m.invr * m_cfg.inverseA));
+    const double xLo = m.phi - halfSpan;
+    const double xHi = m.phi + halfSpan;
+    int jLo =
+        static_cast<int>(std::ceil((xLo + std::numbers::pi) / width - overlap));
+    int jHi = static_cast<int>(std::floor((xHi + std::numbers::pi) / width));
+    jLo = std::clamp(jLo, 0, nSplits - 1);
+    jHi = std::clamp(jHi, 0, nSplits - 1);
+    for (int j = jLo; j <= jHi; ++j) {
+      Acts::Experimental::HoughAccumulatorSection &section =
+          stack[static_cast<std::size_t>(j)];
+      if ((j == jLo || j == jHi) &&
+          !section.isLineInside(
+              std::bind_front(m_qOverPtPhiLineParams, std::cref(m)))) {
+        continue;
+      }
+      section.indices().push_back(index);
+    }
+  }
+
+  for (const auto &section : stack) {
+    ACTS_DEBUG("Initial split " << section.count()
+                                << " for region starting from "
+                                << section.xBegin());
+    for (unsigned index : section.indices()) {
       const PreprocessedMeasurement &m = measurements[index];
       ACTS_DEBUG("phi section "
-                 << startPhi << " x: " << std::cos(m.phi) / m.invr
+                 << section.xBegin() << " x: " << std::cos(m.phi) / m.invr
                  << " y: " << std::sin(m.phi) / m.invr << " z: " << m.z);
     }
   }
@@ -306,7 +348,6 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
     std::span<const float> checkPoints,
     const std::vector<PreprocessedMeasurement> &measurements,
     const LineFunctor &lineFunctor, float maxSpread,
-    std::unordered_set<std::vector<unsigned>, VectorHash> &uniqueClusters,
     std::vector<Phase1Candidate> &output) const {
   const unsigned cnt = section.count();
   const unsigned reqLines = m_cfg.threshold;
@@ -353,12 +394,22 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
           clusteredIndices.push_back(xVals[k].idx);
         }
 
-        // Sort measurement indices to form a canonical key for hash
-        // deduplication
-        std::sort(clusteredIndices.begin(), clusteredIndices.end());
+        // // Sort measurement indices to form a canonical key for hash
+        // // deduplication
+        // std::sort(clusteredIndices.begin(), clusteredIndices.end());
 
-        if (uniqueClusters.insert(clusteredIndices).second) {
-          Phase1Candidate candidate;
+        // if (uniqueClusters.insert(clusteredIndices).second) {
+        //   Phase1Candidate candidate;
+        //   candidate.indices = std::move(clusteredIndices);
+        //   candidate.zMin = section.history(zSplitMinIndex);
+        //   candidate.zWidth = section.history(zSplitWidthIndex);
+        //   candidate.cotThetaMin = section.history(cotThetaSplitMinIndex);
+        //   candidate.cotThetaWidth = section.history(cotThetaSplitWidthIndex);
+        //   output.push_back(std::move(candidate));
+        //   break;
+        // }
+
+        Phase1Candidate candidate;
           candidate.indices = std::move(clusteredIndices);
           candidate.zMin = section.history(zSplitMinIndex);
           candidate.zWidth = section.history(zSplitWidthIndex);
@@ -366,7 +417,7 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
           candidate.cotThetaWidth = section.history(cotThetaSplitWidthIndex);
           output.push_back(std::move(candidate));
           break;
-        }
+
       }
       ++start;
     }
@@ -377,7 +428,7 @@ void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
     const std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
     std::vector<Phase1Candidate> &output,
     const std::vector<PreprocessedMeasurement> &measurements) const {
-  std::unordered_set<std::vector<unsigned>, VectorHash> uniqueClusters;
+
 
   const float maxXSpread = m_cfg.phiMinBinSize * 0.35f;
   const unsigned reqLines = m_cfg.threshold;
@@ -398,7 +449,7 @@ void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
         std::lerp(yBottom, yTop, 0.5f)};
 
     findClustersQOverPtPhi(section, checkPoints, measurements,
-                           m_phiQOverPtLineParams, maxXSpread, uniqueClusters,
+                           m_phiQOverPtLineParams, maxXSpread,
                            output);
   }
 }
@@ -479,19 +530,51 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
           }
         }
 
+        // // Verify that an intermediate space point exists with sufficient
+        // // radial separation (> minDeltaR) from both inner and outer points
+        // bool validRSpread = false;
+        // for (unsigned j = i; j < clusterEndIdx; ++j) {
+        //   const double r = measurements[yVals[j].idx].r;
+        //   if (r - minR > m_cfg.minDeltaR && maxR - r > m_cfg.minDeltaR) {
+        //     validRSpread = true;
+        //     idxMid = j;
+        //     break;
+        //   }
+        // }
+
+        // if (!validRSpread || maxR - minR < 2 * m_cfg.minDeltaR) {
+        //   continue;
+        // }
+
+        /// New variant with early cotThetha check
+        
+        if (maxR - minR <= 2.0 * m_cfg.minDeltaR) {
+          continue;
+        }
+
+        const double minZ = measurements[yVals[idxMin].idx].z;
+        const double maxZ = measurements[yVals[idxMax].idx].z;
+
         // Verify that an intermediate space point exists with sufficient
-        // radial separation (> minDeltaR) from both inner and outer points
+        // radial separation (> minDeltaR) and collinear r-z slope
         bool validRSpread = false;
         for (unsigned j = i; j < clusterEndIdx; ++j) {
-          const double r = measurements[yVals[j].idx].r;
-          if (r - minR > m_cfg.minDeltaR && maxR - r > m_cfg.minDeltaR) {
-            validRSpread = true;
-            idxMid = j;
-            break;
+          const auto &mMid = measurements[yVals[j].idx];
+          if (mMid.r - minR > m_cfg.minDeltaR &&
+              maxR - mMid.r > m_cfg.minDeltaR) {
+            const auto cotTheta01 =
+                static_cast<float>((mMid.z - minZ) / (mMid.r - minR));
+            const auto cotTheta12 =
+                static_cast<float>((maxZ - mMid.z) / (maxR - mMid.r));
+            if (std::abs(cotTheta01 - cotTheta12) <= 0.1f) {
+              validRSpread = true;
+              idxMid = j;
+              break;
+            }
           }
         }
 
-        if (!validRSpread || maxR - minR < 2 * m_cfg.minDeltaR) {
+        if (!validRSpread) {
           continue;
         }
 
@@ -513,7 +596,7 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
 void AdaptiveHoughTransformSeeder::processStackZCotTheta(
     std::vector<Phase1Candidate> &input, std::vector<SeedCandidate> &output,
     const std::vector<PreprocessedMeasurement> &measurements) const {
-  Acts::ScopedTimer st("processStackZCotTheta", logger());
+  //Acts::ScopedTimer st("processStackZCotTheta", logger());
 
   // Hash set to root out duplicate triplets across candidates and check points
   std::unordered_set<std::array<unsigned, 3>, Array3Hash> uniqueClusters;
@@ -557,7 +640,7 @@ void AdaptiveHoughTransformSeeder::processStackZCotThetaSplit(
     std::vector<Acts::Experimental::HoughAccumulatorSection> &output,
     const std::vector<PreprocessedMeasurement> &measurements) const {
   ExplorationOptions opt;
-  opt.xMinBinSize = 101.0f * Acts::UnitConstants::mm;
+  opt.xMinBinSize = 121.0f * Acts::UnitConstants::mm;
   opt.yMinBinSize = 10.1f;
   opt.lineFunctor = m_zCotThetaLineParams;
   opt.decisionFunctor =
