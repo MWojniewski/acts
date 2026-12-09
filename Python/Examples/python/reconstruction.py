@@ -5,6 +5,7 @@ from collections import namedtuple
 
 import acts
 import acts.examples
+import math
 
 u = acts.UnitConstants
 
@@ -476,7 +477,7 @@ def addSeeding(
             adaptiveHoughTransformConfig.trackingGeometry = trackingGeometry
             adaptiveHoughTransformConfig.threshold = 3
             adaptiveHoughTransformConfig.noiseThreshold = 12
-            adaptiveHoughTransformConfig.phiMinBinSize = 2 * 3.14 / 257.0
+            adaptiveHoughTransformConfig.phiMinBinSize = 2*math.pi / (257.0*4.0)
             adaptiveHoughTransformConfig.qOverPtMinBinSize = 16 * 0.9 / 257.0
             adaptiveHoughTransformConfig.qOverPtMin = 1.1
             adaptiveHoughTransformConfig.doSecondPhase = True

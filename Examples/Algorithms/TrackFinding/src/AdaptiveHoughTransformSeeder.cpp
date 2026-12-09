@@ -11,17 +11,162 @@
 #include "Acts/Utilities/ScopedTimer.hpp"
 #include "ActsExamples/EventData/SpacePoint.hpp"
 #include "ActsExamples/Framework/AlgorithmContext.hpp"
-#include <chrono>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iterator>
 #include <map>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 
 namespace ActsExamples {
+
+struct SectionDumper {
+  bool enabled = false;
+  int maxPerBucket = 4;
+  float targetPhiMin = 0.0f;
+  bool hasTargetPhi = false;
+  std::ofstream sectionsOut;
+  std::map<std::string, int> bucketCounts;
+
+  void init(std::size_t eventNumber, const std::string &phase1Mode,
+            const AdaptiveHoughTransformSeeder::Config &cfg, float bFieldA,
+            const std::vector<
+                AdaptiveHoughTransformSeeder::PreprocessedMeasurement>
+                &measurements) {
+    const char *dirEnv = std::getenv("AHT_DUMP_SECTIONS_DIR");
+    if (dirEnv == nullptr || *dirEnv == '\0') {
+      return;
+    }
+
+    std::size_t targetEvent = 0;
+    if (const char *evEnv = std::getenv("AHT_DUMP_EVENT");
+        evEnv != nullptr && *evEnv != '\0') {
+      targetEvent = static_cast<std::size_t>(std::stoul(evEnv));
+    }
+    if (eventNumber != targetEvent) {
+      return;
+    }
+
+    if (const char *maxEnv = std::getenv("AHT_DUMP_MAX_PER_LEVEL");
+        maxEnv != nullptr && *maxEnv != '\0') {
+      maxPerBucket = std::max(1, std::stoi(maxEnv));
+    }
+
+    const std::filesystem::path outDir(dirEnv);
+    std::filesystem::create_directories(outDir);
+
+    // 1. Write algorithm metadata
+    {
+      std::ofstream meta(outDir / "meta.json");
+      meta << std::setprecision(9) << "{\n"
+           << "  \"event\": " << eventNumber << ",\n"
+           << "  \"phase1_mode\": \"" << phase1Mode << "\",\n"
+           << "  \"inverseA\": " << cfg.inverseA << ",\n"
+           << "  \"bFieldA\": " << bFieldA << ",\n"
+           << "  \"phiMinBinSize\": " << cfg.phiMinBinSize << ",\n"
+           << "  \"qOverPtMinBinSize\": " << cfg.qOverPtMinBinSize << ",\n"
+           << "  \"cotThetaMinBinSize\": " << cfg.cotThetaMinBinSize << ",\n"
+           << "  \"minDeltaR\": " << cfg.minDeltaR << ",\n"
+           << "  \"maxDivision\": " << cfg.maxDivision << "\n"
+           << "}\n";
+    }
+
+    // 2. Write preprocessed measurements once for the dumped event
+    {
+      std::ofstream meas(outDir / "measurements.csv");
+      meas << "idx,r,invr,phi,z\n" << std::setprecision(9);
+      for (std::size_t i = 0; i < measurements.size(); ++i) {
+        const auto &m = measurements[i];
+        meas << i << "," << m.r << "," << m.invr << "," << m.phi << "," << m.z
+             << "\n";
+      }
+    }
+
+    // 3. Open JSONL stream for dumped sections
+    sectionsOut.open(outDir / "sections.jsonl");
+    sectionsOut << std::setprecision(9);
+    enabled = sectionsOut.is_open();
+  }
+
+  bool canDump(const std::string &stage, int level) const {
+    if (!enabled) {
+      return false;
+    }
+    const std::string key = stage + "_L" + std::to_string(level);
+    auto it = bucketCounts.find(key);
+    return it == bucketCounts.end() || it->second < maxPerBucket;
+  }
+
+  static void writeUnsignedArray(std::ofstream &os,
+                                 std::span<const unsigned> arr) {
+    os << "[";
+    for (std::size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) {
+        os << ",";
+      }
+      os << arr[i];
+    }
+    os << "]";
+  }
+
+  static void writeFloatArray(std::ofstream &os, std::span<const float> arr) {
+    os << "[";
+    for (std::size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) {
+        os << ",";
+      }
+      os << arr[i];
+    }
+    os << "]";
+  }
+
+  void dumpSection(const std::string &stage, int level,
+                   const std::string &space, float xMin, float xMax, float yMin,
+                   float yMax, std::span<const unsigned> indices,
+                   const std::string &decision = "", int gridNx = 0,
+                   int gridNy = 0, std::span<const float> checkPoints = {},
+                   bool hasWindow = false, float winCheck = 0.0f,
+                   float winLow = 0.0f, float winHigh = 0.0f,
+                   std::span<const unsigned> selectedIndices = {}) {
+    if (!canDump(stage, level)) {
+      return;
+    }
+    const std::string key = stage + "_L" + std::to_string(level);
+    const int seqId = bucketCounts[key]++;
+
+    sectionsOut << "{"
+                << "\"stage\":\"" << stage << "\","
+                << "\"level\":" << level << ","
+                << "\"seq_id\":" << seqId << ","
+                << "\"space\":\"" << space << "\","
+                << "\"x_min\":" << xMin << ","
+                << "\"x_max\":" << xMax << ","
+                << "\"y_min\":" << yMin << ","
+                << "\"y_max\":" << yMax << ","
+                << "\"decision\":\"" << decision << "\","
+                << "\"grid_nx\":" << gridNx << ","
+                << "\"grid_ny\":" << gridNy << ","
+                << "\"has_window\":" << (hasWindow ? "true" : "false") << ","
+                << "\"win_check\":" << winCheck << ","
+                << "\"win_low\":" << winLow << ","
+                << "\"win_high\":" << winHigh << ","
+                << "\"check_points\":";
+    writeFloatArray(sectionsOut, checkPoints);
+    sectionsOut << ",\"indices\":";
+    writeUnsignedArray(sectionsOut, indices);
+    sectionsOut << ",\"selected_indices\":";
+    writeUnsignedArray(sectionsOut, selectedIndices);
+    sectionsOut << "}\n";
+  }
+};
 
 AdaptiveHoughTransformSeeder::AdaptiveHoughTransformSeeder(
     const Config &cfg, std::unique_ptr<const Acts::Logger> logger)
@@ -73,8 +218,17 @@ ProcessCode AdaptiveHoughTransformSeeder::execute(
   sizes.push_back(measurements.size());
   const auto t1 = Clock::now();
 
+  const char *modeEnv = std::getenv("AHT_PHASE1_MODE");
+  const bool useClassicAht =
+      (modeEnv != nullptr && std::string(modeEnv) == "classic");
+  const std::string phase1Mode = useClassicAht ? "classic" : "analytical";
+
+  SectionDumper dumper;
+  dumper.init(ctx.eventNumber, phase1Mode, m_cfg, m_bFieldA, measurements);
+  SectionDumper *dumperPtr = dumper.enabled ? &dumper : nullptr;
+
   std::vector<Acts::Experimental::HoughAccumulatorSection> stack1;
-  fillStackPhiSplit(stack1, measurements);
+  fillStackPhiSplit(stack1, measurements, dumperPtr);
   const auto t2 = Clock::now();
   sizes.push_back(stack1.size());
 
@@ -83,7 +237,7 @@ ProcessCode AdaptiveHoughTransformSeeder::execute(
                              -m_cfg.zRange, -m_cfg.cotThetaRange);
   }
   std::vector<Acts::Experimental::HoughAccumulatorSection> stack2;
-  processStackZCotThetaSplit(stack1, stack2, measurements);
+  processStackZCotThetaSplit(stack1, stack2, measurements, dumperPtr);
   sizes.push_back(stack2.size());
   if (m_cfg.doSecondPhase) {
     for (auto &section : stack2) {
@@ -102,13 +256,15 @@ ProcessCode AdaptiveHoughTransformSeeder::execute(
     section.setDivisionLevel(0);
   }
 
-  processStackQOverPtPhi(stack2, stack1, measurements);
+  processStackQOverPtPhi(stack2, stack1, measurements, useClassicAht,
+                         dumperPtr);
   const auto t4 = Clock::now();
 
   sizes.push_back(stack1.size());
 
   std::vector<Phase1Candidate> phase1Candidates;
-  processQOverPtPhiSlidingWindow(stack1, phase1Candidates, measurements);
+  processQOverPtPhiSlidingWindow(stack1, phase1Candidates, measurements,
+                                 dumperPtr);
 
   sizes.push_back(phase1Candidates.size());
 
@@ -116,7 +272,7 @@ ProcessCode AdaptiveHoughTransformSeeder::execute(
 
   std::vector<SeedCandidate> stack3;
   if (m_cfg.doSecondPhase) {
-    processStackZCotTheta(phase1Candidates, stack3, measurements);
+    processStackZCotTheta(phase1Candidates, stack3, measurements, dumperPtr);
   }
   const auto t6 = Clock::now();
 
@@ -185,8 +341,9 @@ void AdaptiveHoughTransformSeeder::preparePreprocessedMeasurements(
 
 void AdaptiveHoughTransformSeeder::fillStackPhiSplit(
     std::vector<Acts::Experimental::HoughAccumulatorSection> &stack,
-    const std::vector<PreprocessedMeasurement> &measurements) const {
-  //Acts::ScopedTimer st("splitInQuadrants", logger());
+    const std::vector<PreprocessedMeasurement> &measurements,
+    SectionDumper *dumper) const {
+  // Acts::ScopedTimer st("splitInQuadrants", logger());
   const int nSplits = 215;
   const auto wedgeWidth = static_cast<float>(2.0 * std::numbers::pi / nSplits);
   constexpr float wedgeOverlap = 1.05f;
@@ -220,13 +377,15 @@ void AdaptiveHoughTransformSeeder::fillStackPhiSplit(
   const double overlap = static_cast<double>(wedgeOverlap);
   for (unsigned index = 0; index < measurements.size(); ++index) {
     const PreprocessedMeasurement &m = measurements[index];
-    const double halfSpan =
-        std::abs(qOverPtMax / (m.invr * m_cfg.inverseA));
+    const double halfSpan = std::abs(qOverPtMax / (m.invr * m_cfg.inverseA));
     const double xLo = m.phi - halfSpan;
     const double xHi = m.phi + halfSpan;
     int jLo =
         static_cast<int>(std::ceil((xLo + std::numbers::pi) / width - overlap));
     int jHi = static_cast<int>(std::floor((xHi + std::numbers::pi) / width));
+    if (jHi < 0 || jLo >= nSplits) {
+      continue;
+    }
     jLo = std::clamp(jLo, 0, nSplits - 1);
     jHi = std::clamp(jHi, 0, nSplits - 1);
     for (int j = jLo; j <= jHi; ++j) {
@@ -252,85 +411,270 @@ void AdaptiveHoughTransformSeeder::fillStackPhiSplit(
                  << " y: " << std::sin(m.phi) / m.invr << " z: " << m.z);
     }
   }
+
+  if (dumper != nullptr && dumper->enabled && !stack.empty()) {
+    const int mid = nSplits / 2;
+    dumper->targetPhiMin =
+        stack[static_cast<std::size_t>(mid)].history(phiSplitMinIndex);
+    dumper->hasTargetPhi = true;
+    for (int offset = 0; offset < dumper->maxPerBucket; ++offset) {
+      const int idx = std::clamp(mid - 1 + offset, 0, nSplits - 1);
+      const auto &sec = stack[static_cast<std::size_t>(idx)];
+      dumper->dumpSection("phiSplit", 0, "phi_qOverPt", sec.xBegin(),
+                          sec.xBegin() + sec.xSize(), sec.yBegin(),
+                          sec.yBegin() + sec.ySize(), sec.indices());
+    }
+  }
 }
 
 void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
     std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
     std::vector<Acts::Experimental::HoughAccumulatorSection> &output,
-    const std::vector<PreprocessedMeasurement> &measurements) const {
-  struct Stats {
-    double drilledArea{};
-    double acceptedArea{};
-    int nDrilledSectionsStandard{};
-    int nDrilledSectionsExtra{};
-    int nAcceptedLines{};
-    int nAcceptedSections{};
-    int discardedByThresholdCut{};
-    int discardedByCrossingCut{};
-  };
-  std::map<int, Stats> sStat;
-  ExplorationOptions opt;
-  opt.xMinBinSize = m_cfg.phiMinBinSize;
-  opt.yMinBinSize = m_cfg.qOverPtMinBinSize;
-  opt.lineFunctor = m_qOverPtPhiLineParams;
-  opt.decisionFunctor =
-      [&sStat, &cfg = m_cfg](
-          const Acts::Experimental::HoughAccumulatorSection &section,
-          const std::vector<PreprocessedMeasurement> &) {
-        using enum HoughAccumulatorSection::Decision;
+    const std::vector<PreprocessedMeasurement> &measurements,
+    bool useClassicAht, SectionDumper *dumper) const {
+  output.clear();
+  if (input.empty()) {
+    return;
+  }
 
-        if (section.count() < cfg.threshold) {
-          sStat[section.divisionLevel()].discardedByThresholdCut += 1;
-          return Discard;
-        }
+  if (useClassicAht) {
+    struct Stats {
+      double drilledArea{};
+      double acceptedArea{};
+      int nDrilledSectionsStandard{};
+      int nDrilledSectionsExtra{};
+      int nAcceptedLines{};
+      int nAcceptedSections{};
+      int discardedByThresholdCut{};
+      int discardedByCrossingCut{};
+    };
+    std::map<int, Stats> sStat;
+    ExplorationOptions opt;
+    opt.xMinBinSize = m_cfg.phiMinBinSize;
+    opt.yMinBinSize = m_cfg.qOverPtMinBinSize;
+    opt.lineFunctor = m_qOverPtPhiLineParams;
+    opt.decisionFunctor =
+        [this, &sStat, &cfg = m_cfg, &measurements, dumper](
+            const Acts::Experimental::HoughAccumulatorSection &section,
+            const std::vector<PreprocessedMeasurement> &) {
+          using enum HoughAccumulatorSection::Decision;
 
-        if (section.divisionLevel() <= cfg.maxDivision - 1) {
-          sStat[section.divisionLevel()].nDrilledSectionsStandard++;
+          auto maybeDump = [&](const char *decisionStr) {
+            if (dumper != nullptr && dumper->enabled &&
+                (!dumper->hasTargetPhi ||
+                 std::abs(section.history(phiSplitMinIndex) -
+                          dumper->targetPhiMin) <= 1e-5f)) {
+              const int lvl = section.divisionLevel();
+              if (dumper->canDump("aht_phase1", lvl)) {
+                dumper->dumpSection(
+                    "aht_phase1", lvl, "phi_qOverPt", section.xBegin(),
+                    section.xBegin() + section.xSize(), section.yBegin(),
+                    section.yBegin() + section.ySize(), section.indices(),
+                    decisionStr);
+              }
+            }
+          };
+
+          if (section.count() < cfg.threshold) {
+            sStat[section.divisionLevel()].discardedByThresholdCut += 1;
+            maybeDump("Discard");
+            return Discard;
+          }
+
+          if (section.divisionLevel() >= 3 &&
+              section.count() < 6 * cfg.threshold &&
+              !Acts::Experimental::passIntersectionsCheck(
+                  section, measurements, m_qOverPtPhiLineParams,
+                  cfg.threshold)) {
+            sStat[section.divisionLevel()].discardedByCrossingCut += 1;
+            maybeDump("Discard");
+            return Discard;
+          }
+
+          if (section.divisionLevel() < cfg.maxDivision) {
+            sStat[section.divisionLevel()].nDrilledSectionsStandard++;
+            sStat[section.divisionLevel()].drilledArea +=
+                section.xSize() * section.ySize();
+            maybeDump("Drill");
+            return Drill;
+          }
+
+          if (section.count() >= cfg.threshold &&
+              section.xSize() <= cfg.phiMinBinSize &&
+              section.ySize() <= cfg.qOverPtMinBinSize) {
+            sStat[section.divisionLevel()].nAcceptedSections++;
+            sStat[section.divisionLevel()].nAcceptedLines += section.count();
+            sStat[section.divisionLevel()].acceptedArea +=
+                section.xSize() * section.ySize();
+            maybeDump("Accept");
+            return Accept;
+          }
           sStat[section.divisionLevel()].drilledArea +=
               section.xSize() * section.ySize();
+          sStat[section.divisionLevel()].nDrilledSectionsExtra++;
+          maybeDump("Drill");
           return Drill;
-        }
+        };
 
-        if (section.count() >= cfg.threshold &&
-            section.xSize() <= cfg.phiMinBinSize &&
-            section.ySize() <= cfg.qOverPtMinBinSize) {
-          sStat[section.divisionLevel()].nAcceptedSections++;
-          sStat[section.divisionLevel()].nAcceptedLines += section.count();
-          sStat[section.divisionLevel()].acceptedArea +=
-              section.xSize() * section.ySize();
-          return Accept;
-        }
-        sStat[section.divisionLevel()].drilledArea +=
-            section.xSize() * section.ySize();
-        sStat[section.divisionLevel()].nDrilledSectionsExtra++;
-        return Drill;
-      };
-
-  exploreHoughParametersSpace(input, measurements, opt, output);
-  const unsigned nl = std::accumulate(
-      output.begin(), output.end(), 0,
-      [](unsigned sum, const Acts::Experimental::HoughAccumulatorSection &s) {
-        return sum + s.count();
-      });
-  ACTS_VERBOSE("Phi - qOverPt scan finds "
-               << output.size() << " solutions, included measurements " << nl);
-  ACTS_VERBOSE("size " << sStat.size());
-  ACTS_VERBOSE("===========================================================");
-  ACTS_VERBOSE(" [Q/pT - Phi] process stats ");
-  ACTS_VERBOSE("===========================================================");
-  for (const auto &[div, stats] : sStat) {
-    ACTS_VERBOSE(
-        "Lvl: " << div << " | Cut(Thresh): " << stats.discardedByThresholdCut
-                << " | Cut(Cross): " << stats.discardedByCrossingCut
-                << " | Area(Drill): " << stats.drilledArea
-                << " | nSections(Drill_standard): "
-                << stats.nDrilledSectionsStandard
-                << " | nSections(Drill_expand): " << stats.nDrilledSectionsExtra
-                << " | Area(Accept): " << stats.acceptedArea
-                << " | nSections(Accept): " << stats.nAcceptedSections
-                << " | nLines(Accept): " << stats.nAcceptedLines);
+    exploreHoughParametersSpace(input, measurements, opt, output);
+    const unsigned nl = std::accumulate(
+        output.begin(), output.end(), 0,
+        [](unsigned sum, const Acts::Experimental::HoughAccumulatorSection &s) {
+          return sum + s.count();
+        });
+    ACTS_VERBOSE("Phi - qOverPt scan finds "
+                 << output.size() << " solutions, included measurements "
+                 << nl);
+    ACTS_VERBOSE("size " << sStat.size());
+    ACTS_INFO("===========================================================");
+    ACTS_INFO(" [Q/pT - Phi] process stats ");
+    ACTS_INFO("===========================================================");
+    for (const auto &[div, stats] : sStat) {
+      ACTS_INFO("Lvl: " << div
+                           << " | Cut(Thresh): " << stats.discardedByThresholdCut
+                           << " | Cut(Cross): " << stats.discardedByCrossingCut
+                           << " | Area(Drill): " << stats.drilledArea
+                           << " | nSections(Drill_standard): "
+                           << stats.nDrilledSectionsStandard
+                           << " | nSections(Drill_expand): "
+                           << stats.nDrilledSectionsExtra
+                           << " | Area(Accept): " << stats.acceptedArea
+                           << " | nSections(Accept): "
+                           << stats.nAcceptedSections
+                           << " | nLines(Accept): " << stats.nAcceptedLines);
+    }
+    ACTS_INFO("===========================================================");
+    return;
   }
-  ACTS_VERBOSE("===========================================================");
+
+  // Analytical 1-shot binning mode matching the uniform leaf grid (nx x ny)
+  const float xSize0 = input.front().xSize();
+  const float ySize0 = input.front().ySize();
+
+  int kx = 0;
+  for (float xs = xSize0; xs > m_cfg.phiMinBinSize; xs *= 0.5f) {
+    ++kx;
+  }
+  int ky = 0;
+  for (float ys = ySize0; ys > m_cfg.qOverPtMinBinSize; ys *= 0.5f) {
+    ++ky;
+  }
+  const int extraDivs =
+      std::max(0, static_cast<int>(m_cfg.maxDivision) - std::max(kx, ky));
+  const int nx = 1 << (kx + extraDivs);
+  const int ny = 1 << (ky + extraDivs);
+  const int totalLevels = std::max(kx, ky) + extraDivs;
+
+  const float dx = xSize0 / static_cast<float>(nx);
+  const float dy = ySize0 / static_cast<float>(ny);
+  const double dDy = static_cast<double>(dy);
+
+  std::vector<std::vector<unsigned>> yBins(static_cast<std::size_t>(ny));
+  std::size_t totalAcceptedLines = 0;
+
+  for (const auto &section : input) {
+    if (section.count() < m_cfg.threshold) {
+      continue;
+    }
+
+    const bool dumpThisSection =
+        dumper != nullptr && dumper->enabled &&
+        (!dumper->hasTargetPhi ||
+         std::abs(section.history(phiSplitMinIndex) - dumper->targetPhiMin) <=
+             1e-5f);
+
+    if (dumpThisSection) {
+      dumper->dumpSection("analytical_phase1", 0, "phi_qOverPt",
+                          section.xBegin(), section.xBegin() + section.xSize(),
+                          section.yBegin(), section.yBegin() + section.ySize(),
+                          section.indices(), "AnalyticalGrid", nx, ny);
+    }
+
+    const float x0 = section.xBegin();
+    const float y0 = section.yBegin();
+    const double dY0 = static_cast<double>(y0);
+
+    for (int ix = 0; ix < nx; ++ix) {
+      for (auto &bin : yBins) {
+        bin.clear();
+      }
+
+      const float subX0 = x0 + static_cast<float>(ix) * dx;
+      const float subX1 = subX0 + dx;
+
+      // Project each measurement line onto [subX0, subX1] and bin analytically
+      // along the monotonic y = q/pT axis in O(1) per measurement.
+      for (unsigned measIdx : section.indices()) {
+        const PreprocessedMeasurement &m = measurements[measIdx];
+        const double slope = m.invr * m_cfg.inverseA;
+        const double v0 = slope * (static_cast<double>(subX0) - m.phi);
+        const double v1 = slope * (static_cast<double>(subX1) - m.phi);
+        const double yLo = std::min(v0, v1);
+        const double yHi = std::max(v0, v1);
+
+        int bLo = static_cast<int>(std::ceil((yLo - dY0) / dDy - 1.0));
+        int bHi = static_cast<int>(std::floor((yHi - dY0) / dDy));
+        if (bHi < 0 || bLo >= ny) {
+          continue;
+        }
+        bLo = std::clamp(bLo, 0, ny - 1);
+        bHi = std::clamp(bHi, 0, ny - 1);
+
+        for (int b = bLo; b <= bHi; ++b) {
+          if (b == bLo || b == bHi) {
+            const float binY0 = y0 + static_cast<float>(b) * dy;
+            Acts::Experimental::HoughAccumulatorSection probe(dx, dy, subX0,
+                                                              binY0);
+            if (!probe.isLineInside(
+                    std::bind_front(m_qOverPtPhiLineParams, std::cref(m)))) {
+              continue;
+            }
+          }
+          yBins[static_cast<std::size_t>(b)].push_back(measIdx);
+        }
+      }
+
+      // Emit only leaf sections meeting the occupancy threshold
+      for (int b = 0; b < ny; ++b) {
+        auto &binIndices = yBins[static_cast<std::size_t>(b)];
+        if (binIndices.size() < m_cfg.threshold) {
+          continue;
+        }
+
+        totalAcceptedLines += binIndices.size();
+        const float binY0 = y0 + static_cast<float>(b) * dy;
+
+        output.emplace_back(dx, dy, subX0, binY0);
+        auto &leaf = output.back();
+        leaf.indices() = std::move(binIndices);
+        leaf.setHistory(phiSplitMinIndex, section.history(phiSplitMinIndex));
+        leaf.setHistory(phiSplitWidthIndex,
+                        section.history(phiSplitWidthIndex));
+        leaf.setHistory(zSplitMinIndex, section.history(zSplitMinIndex));
+        leaf.setHistory(zSplitWidthIndex, section.history(zSplitWidthIndex));
+        leaf.setHistory(cotThetaSplitMinIndex,
+                        section.history(cotThetaSplitMinIndex));
+        leaf.setHistory(cotThetaSplitWidthIndex,
+                        section.history(cotThetaSplitWidthIndex));
+        leaf.setDivisionLevel(totalLevels);
+
+        if (dumpThisSection) {
+          dumper->dumpSection("analytical_phase1", totalLevels, "phi_qOverPt",
+                              leaf.xBegin(), leaf.xBegin() + leaf.xSize(),
+                              leaf.yBegin(), leaf.yBegin() + leaf.ySize(),
+                              leaf.indices(), "Accept");
+        }
+      }
+    }
+  }
+
+  if (!output.empty()) {
+    ACTS_VERBOSE("Phi size: " << output[0].xSize() << " | "
+                              << "Q/Pt size: " << output[0].ySize());
+  }
+  ACTS_VERBOSE("Phi - qOverPt analytical scan finds "
+               << output.size() << " solutions, included measurements "
+               << totalAcceptedLines);
 }
 
 // Phase 1 cluster extraction in (phi, q/pT) parameter space: Here the
@@ -339,8 +683,8 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
 // factor A is small, lines in this plane are nearly vertical (steep slope in
 // q/pT vs phi). Slicing horizontally at fixed y = q/pT (checkPoints) and
 // evaluating intersections along x = phi (xVals) therefore yields sharp cluster
-// localization. After sorting xVals in, a greedy two-pointer sliding
-// window collects the first dense bundle of at least `threshold` lines within
+// localization. After sorting xVals, a greedy two-pointer sliding window
+// collects the first dense bundle of at least `threshold` lines within
 // `maxSpread` and packages all participating measurement indices into a
 // Phase1Candidate.
 void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
@@ -348,7 +692,7 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
     std::span<const float> checkPoints,
     const std::vector<PreprocessedMeasurement> &measurements,
     const LineFunctor &lineFunctor, float maxSpread,
-    std::vector<Phase1Candidate> &output) const {
+    std::vector<Phase1Candidate> &output, SectionDumper *dumper) const {
   const unsigned cnt = section.count();
   const unsigned reqLines = m_cfg.threshold;
 
@@ -394,30 +738,24 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
           clusteredIndices.push_back(xVals[k].idx);
         }
 
-        // // Sort measurement indices to form a canonical key for hash
-        // // deduplication
-        // std::sort(clusteredIndices.begin(), clusteredIndices.end());
-
-        // if (uniqueClusters.insert(clusteredIndices).second) {
-        //   Phase1Candidate candidate;
-        //   candidate.indices = std::move(clusteredIndices);
-        //   candidate.zMin = section.history(zSplitMinIndex);
-        //   candidate.zWidth = section.history(zSplitWidthIndex);
-        //   candidate.cotThetaMin = section.history(cotThetaSplitMinIndex);
-        //   candidate.cotThetaWidth = section.history(cotThetaSplitWidthIndex);
-        //   output.push_back(std::move(candidate));
-        //   break;
-        // }
-
         Phase1Candidate candidate;
-          candidate.indices = std::move(clusteredIndices);
-          candidate.zMin = section.history(zSplitMinIndex);
-          candidate.zWidth = section.history(zSplitWidthIndex);
-          candidate.cotThetaMin = section.history(cotThetaSplitMinIndex);
-          candidate.cotThetaWidth = section.history(cotThetaSplitWidthIndex);
-          output.push_back(std::move(candidate));
-          break;
+        candidate.indices = std::move(clusteredIndices);
+        candidate.zMin = section.history(zSplitMinIndex);
+        candidate.zWidth = section.history(zSplitWidthIndex);
+        candidate.cotThetaMin = section.history(cotThetaSplitMinIndex);
+        candidate.cotThetaWidth = section.history(cotThetaSplitWidthIndex);
 
+        if (dumper != nullptr && dumper->canDump("sw_phase1", 0)) {
+          dumper->dumpSection(
+              "sw_phase1", 0, "phi_qOverPt", section.xBegin(),
+              section.xBegin() + section.xSize(), section.yBegin(),
+              section.yBegin() + section.ySize(), section.indices(), "Accept",
+              0, 0, checkPoints, true, yCheck, xVals[start].x,
+              xVals[start].x + maxSpread, candidate.indices);
+        }
+
+        output.push_back(std::move(candidate));
+        break;
       }
       ++start;
     }
@@ -427,8 +765,9 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
 void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
     const std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
     std::vector<Phase1Candidate> &output,
-    const std::vector<PreprocessedMeasurement> &measurements) const {
-
+    const std::vector<PreprocessedMeasurement> &measurements,
+    SectionDumper *dumper) const {
+  output.reserve(input.size());
 
   const float maxXSpread = m_cfg.phiMinBinSize * 0.35f;
   const unsigned reqLines = m_cfg.threshold;
@@ -449,8 +788,7 @@ void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
         std::lerp(yBottom, yTop, 0.5f)};
 
     findClustersQOverPtPhi(section, checkPoints, measurements,
-                           m_phiQOverPtLineParams, maxXSpread,
-                           output);
+                           m_phiQOverPtLineParams, maxXSpread, output, dumper);
   }
 }
 
@@ -464,15 +802,17 @@ void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
 // window of at least `threshold` lines, we perform in-place radial verification
 // to form a physical 3-point seed:
 //   1. Identify minR and maxR space points.
-//   2. Require total radial span (maxR - minR >= 2 * minDeltaR) and at least
-//      one intermediate point separated by > minDeltaR from both extremes.
+//   2. Require total radial span (maxR - minR > 2 * minDeltaR) and at least
+//      one intermediate point separated by > minDeltaR from both extremes with
+//      collinear r-z slope.
 //   3. Canonicalize and deduplicate the resulting 3-index array via Array3Hash.
 void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
     const std::vector<unsigned> &indices, std::span<const float> checkPoints,
+    float zMin, float zWidth, float cotThetaMin, float cotThetaWidth,
     const std::vector<PreprocessedMeasurement> &measurements,
     const LineFunctor &lineFunctor, float maxSpread,
     std::unordered_set<std::array<unsigned, 3>, Array3Hash> &uniqueClusters,
-    std::vector<SeedCandidate> &output) const {
+    std::vector<SeedCandidate> &output, SectionDumper *dumper) const {
   const unsigned cnt = indices.size();
   const unsigned reqLines = m_cfg.threshold;
 
@@ -530,24 +870,6 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
           }
         }
 
-        // // Verify that an intermediate space point exists with sufficient
-        // // radial separation (> minDeltaR) from both inner and outer points
-        // bool validRSpread = false;
-        // for (unsigned j = i; j < clusterEndIdx; ++j) {
-        //   const double r = measurements[yVals[j].idx].r;
-        //   if (r - minR > m_cfg.minDeltaR && maxR - r > m_cfg.minDeltaR) {
-        //     validRSpread = true;
-        //     idxMid = j;
-        //     break;
-        //   }
-        // }
-
-        // if (!validRSpread || maxR - minR < 2 * m_cfg.minDeltaR) {
-        //   continue;
-        // }
-
-        /// New variant with early cotThetha check
-        
         if (maxR - minR <= 2.0 * m_cfg.minDeltaR) {
           continue;
         }
@@ -586,6 +908,13 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
         std::sort(clusteredIndices.begin(), clusteredIndices.end());
 
         if (uniqueClusters.insert(clusteredIndices).second) {
+          if (dumper != nullptr && dumper->canDump("sw_phase2", 0)) {
+            dumper->dumpSection("sw_phase2", 0, "z_cotTheta", zMin,
+                                zMin + zWidth, cotThetaMin,
+                                cotThetaMin + cotThetaWidth, indices, "Accept",
+                                0, 0, checkPoints, true, xCheck, baseY,
+                                baseY + maxSpread, clusteredIndices);
+          }
           output.push_back({clusteredIndices});
         }
       }
@@ -595,8 +924,9 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
 
 void AdaptiveHoughTransformSeeder::processStackZCotTheta(
     std::vector<Phase1Candidate> &input, std::vector<SeedCandidate> &output,
-    const std::vector<PreprocessedMeasurement> &measurements) const {
-  //Acts::ScopedTimer st("processStackZCotTheta", logger());
+    const std::vector<PreprocessedMeasurement> &measurements,
+    SectionDumper *dumper) const {
+  // Acts::ScopedTimer st("processStackZCotTheta", logger());
 
   // Hash set to root out duplicate triplets across candidates and check points
   std::unordered_set<std::array<unsigned, 3>, Array3Hash> uniqueClusters;
@@ -622,9 +952,11 @@ void AdaptiveHoughTransformSeeder::processStackZCotTheta(
     }
 
     // Perform 1D cluster search in z - cot(theta) space
-    findClustersZCotTheta(candidate.indices, checkPoints, measurements,
+    findClustersZCotTheta(candidate.indices, checkPoints, candidate.zMin,
+                          candidate.zWidth, candidate.cotThetaMin,
+                          candidate.cotThetaWidth, measurements,
                           m_zCotThetaLineParams, maxYSpread, uniqueClusters,
-                          output);
+                          output, dumper);
   }
 
   ACTS_DEBUG("===========================================================");
@@ -638,7 +970,8 @@ void AdaptiveHoughTransformSeeder::processStackZCotTheta(
 void AdaptiveHoughTransformSeeder::processStackZCotThetaSplit(
     std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
     std::vector<Acts::Experimental::HoughAccumulatorSection> &output,
-    const std::vector<PreprocessedMeasurement> &measurements) const {
+    const std::vector<PreprocessedMeasurement> &measurements,
+    SectionDumper *dumper) const {
   ExplorationOptions opt;
   opt.xMinBinSize = 121.0f * Acts::UnitConstants::mm;
   opt.yMinBinSize = 10.1f;
@@ -667,6 +1000,22 @@ void AdaptiveHoughTransformSeeder::processStackZCotThetaSplit(
       });
   ACTS_DEBUG("Z - cotTheta split scan finds "
              << output.size() << " included measurements " << nl);
+
+  if (dumper != nullptr && dumper->enabled) {
+    for (const auto &sec : output) {
+      if (dumper->hasTargetPhi &&
+          std::abs(sec.history(phiSplitMinIndex) - dumper->targetPhiMin) >
+              1e-5f) {
+        continue;
+      }
+      dumper->dumpSection("zCotSplit", 0, "z_cotTheta", sec.xBegin(),
+                          sec.xBegin() + sec.xSize(), sec.yBegin(),
+                          sec.yBegin() + sec.ySize(), sec.indices());
+      if (!dumper->canDump("zCotSplit", 0)) {
+        break;
+      }
+    }
+  }
 }
 
 void AdaptiveHoughTransformSeeder::makeSeeds(
@@ -733,31 +1082,6 @@ void AdaptiveHoughTransformSeeder::makeSeeds(
                  << " invalid seed candidates (insufficient points) out of "
                  << solutions.size() << " total sections.");
   }
-}
-
-bool AdaptiveHoughTransformSeeder::passIntersectionsCheck(
-    const Acts::Experimental::HoughAccumulatorSection &section,
-    const std::vector<PreprocessedMeasurement> &measurements,
-    const LineFunctor &lineFunctor, unsigned threshold) const {
-  unsigned inside = 0;
-  for (std::size_t idx1 = 0; idx1 < section.count(); ++idx1) {
-    const auto &m1 = measurements[section.indices()[idx1]];
-    std::function<float(float)> line1 =
-        std::bind_front(lineFunctor, std::cref(m1));
-    for (std::size_t idx2 = idx1 + 1; idx2 < section.count(); ++idx2) {
-      const auto &m2 = measurements[section.indices()[idx2]];
-      std::function<float(float)> line2 =
-          std::bind_front(lineFunctor, std::cref(m2));
-      if (section.isCrossingInside(line1, line2)) {
-        inside++;
-        if (inside >= threshold) {
-          return true;
-        }
-      }
-    }
-  }
-  ACTS_VERBOSE("Number of crossings inside of section " << inside);
-  return inside >= threshold;
 }
 
 void AdaptiveHoughTransformSeeder::deduplicate(

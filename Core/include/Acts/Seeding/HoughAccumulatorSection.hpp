@@ -21,6 +21,14 @@ namespace Acts::Experimental {
 /// @brief helper class for adaptive traversal of HT space
 class HoughAccumulatorSection {
  public:
+  /// Result of checking whether two lines intersect within this section.
+  struct CrossingResult {
+    bool crosses{};
+    /// Valid only when @c crosses is true.
+    float x{};
+    float y{};
+  };
+
   /// @brief Defines the fate of section during traversal
   enum class Decision {
     Discard,  //< the section is not to be explored further
@@ -160,17 +168,16 @@ class HoughAccumulatorSection {
   /// @param function is callable used to check crossing at the edges
   /// @return true if the line passes the section
   template <typename F>
-  bool isLineInside(F &&function) const &
-    requires std::invocable<F, float>;
+  bool isLineInside(F &&function) const &requires std::invocable<F, float>;
 
   /// @brief check if the lines cross inside the section
   /// @param line1 - functional form of line 1
   /// @param line2 - functional form of line 2
   /// @warning note that this function is assuming that these are lines and the derivative is positive.
-  /// @return true if the two lines cross in the section
-  template <typename F>
-  bool isCrossingInside(F &&line1, F &&line2) const &
-    requires std::invocable<F, float>;
+  /// @return whether the lines cross in the section and their coordinates
+  template <typename F1, typename F2>
+  CrossingResult isCrossingInside(F1 &&line1, F2 &&line2)
+      const &requires std::invocable<F1, float> && std::invocable<F2, float>;
 
   /// @brief size accessor
   /// @return size in x direction
@@ -224,11 +231,10 @@ inline bool HoughAccumulatorSection::isLineInside(F &&function) const &
                    : yB > m_yBegin && yE < m_yBegin + m_ySize;
 }
 
-template <typename F>
-inline bool HoughAccumulatorSection::isCrossingInside(F &&line1,
-                                                      F &&line2) const &
-  requires std::invocable<F, float>
-{
+template <typename F1, typename F2>
+inline HoughAccumulatorSection::CrossingResult
+HoughAccumulatorSection::isCrossingInside(F1 &&line1, F2 &&line2)
+    const &requires std::invocable<F1, float> && std::invocable<F2, float> {
   // this microalgorithm idea is illustrated below
   // section left section right
   // example with crossing
@@ -263,8 +269,19 @@ inline bool HoughAccumulatorSection::isCrossingInside(F &&line1,
   const float dR = y1R - y2R;
 
   if (dL * dR > 0) {
-    return false;
+    return {};
   }
+
+  const float absDL = std::abs(dL);
+  const float absDR = std::abs(dR);
+
+  // Coincident lines do not have a unique intersection coordinate.
+  if (absDL + absDR == 0.0f) {
+    return {};
+  }
+
+  const float t = absDL / (absDL + absDR);
+  const float xCross = std::lerp(xL, xR, t);
 
   // --- Step 2: Check if either line fully spans inside vertically ---
   const auto checkVerticalOverlap = [this](float y) {
@@ -272,32 +289,22 @@ inline bool HoughAccumulatorSection::isCrossingInside(F &&line1,
   };
 
   if (checkVerticalOverlap(y1L) && checkVerticalOverlap(y1R)) {
-    return true;
+    const float yCross = 0.5f * (line1(xCross) + line2(xCross));
+    return {true, xCross, yCross};
   }
 
   if (checkVerticalOverlap(y2L) && checkVerticalOverlap(y2R)) {
-    return true;
+    const float yCross = 0.5f * (line1(xCross) + line2(xCross));
+    return {true, xCross, yCross};
   }
-
-  // --- Step 3: Approximate crossing position ---
-  // Linear interpolation assuming near-linear behavior
-  const float abs_dL = std::abs(dL);
-  const float abs_dR = std::abs(dR);
-
-  // Avoid division by zero (parallel & overlapping edge case)
-  if (abs_dL + abs_dR == 0.0f) {
-    return false;
-  }
-
-  const float t = abs_dL / (abs_dL + abs_dR);  // fraction from left
-  const float xCross = std::lerp(xL, xR, t);
 
   // --- Step 4: Check if crossing lies inside vertical bounds ---
   const float yCross1 = line1(xCross);
   const float yCross2 = line2(xCross);
   const float yCross = 0.5f * (yCross1 + yCross2);  // intersection approx
 
-  return checkVerticalOverlap(yCross);
+  return checkVerticalOverlap(yCross) ? CrossingResult{true, xCross, yCross}
+                                      : CrossingResult{};
 }
 
 /// @brief structure that keeps HT space traversal options
@@ -411,7 +418,7 @@ void exploreHoughParametersSpace(
 /// @param section - section to rest against
 /// @param measurements - vector of measurements
 /// @param lineFunctor - the function defining line
-/// @param threshold - number of crossings required for positive decision (it is provided so early exit can be implemented)
+/// @param threshold - number of crossing pairs required in one x/y bin
 /// @return true if the check passes
 template <typename Measurement, typename Functor>
 bool passIntersectionsCheck(const HoughAccumulatorSection &section,
@@ -419,56 +426,48 @@ bool passIntersectionsCheck(const HoughAccumulatorSection &section,
                             const Functor &lineFunctor,
                             const std::uint32_t threshold) {
   const std::size_t count = section.count();
+  constexpr std::size_t kNumXBins = 8;
+  constexpr std::size_t kNumYBins = 2;
   const float xLeft = section.xBegin();
-  const float xRight = xLeft + section.xSize();
+  const float xSize = section.xSize();
+  const float yBottom = section.yBegin();
+  const float ySize = section.ySize();
   const auto &indices = section.indices();
+  std::array<std::uint32_t, kNumXBins * kNumYBins> crossingsByXY{};
 
-  // Small Buffer Optimization
-  constexpr std::size_t kMaxStackLines = 64;
-
-  if (count <= kMaxStackLines) {
-    std::array<float, kMaxStackLines> yLeft{};
-    std::array<float, kMaxStackLines> yRight{};
-
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto &m = measurements[indices[i]];
-      yLeft[i] = lineFunctor(m, xLeft);
-      yRight[i] = lineFunctor(m, xRight);
-    }
-
-    std::uint32_t inside = 0;
-    for (std::uint32_t i = 0; i < count; ++i) {
-      for (std::uint32_t j = i + 1; j < count; ++j) {
-        if ((yLeft[i] - yLeft[j]) * (yRight[i] - yRight[j]) < 0.0f) {
-          inside++;
-          if (inside >= threshold) {
-            return true;  // Early exit
-          }
-        }
-      }
-    }
-    return false;
-  } else {
-    std::vector<float> yLeft(count);
-    std::vector<float> yRight(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-      const auto &m = measurements[indices[i]];
-      yLeft[i] = lineFunctor(m, xLeft);
-      yRight[i] = lineFunctor(m, xRight);
-    }
-    std::uint32_t inside = 0;
-    for (std::uint32_t i = 0; i < count; ++i) {
-      for (std::uint32_t j = i + 1; j < count; ++j) {
-        if ((yLeft[i] - yLeft[j]) * (yRight[i] - yRight[j]) < 0.0f) {
-          inside++;
-          if (inside >= threshold) {
-            return true;  // Early exit
-          }
-        }
-      }
-    }
-    return inside >= threshold;
+  if (threshold == 0) {
+    return true;
   }
+  if (xSize <= 0.0f || ySize <= 0.0f) {
+    return false;
+  }
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &m1 = measurements[indices[i]];
+    const auto line1 = [&](float x) { return lineFunctor(m1, x); };
+    for (std::size_t j = i + 1; j < count; ++j) {
+      const auto &m2 = measurements[indices[j]];
+      const auto line2 = [&](float x) { return lineFunctor(m2, x); };
+      const auto crossing = section.isCrossingInside(line1, line2);
+      if (!crossing.crosses) {
+        continue;
+      }
+
+      const float normalizedX =
+          std::clamp((crossing.x - xLeft) / xSize, 0.0f, 1.0f);
+      const float normalizedY =
+          std::clamp((crossing.y - yBottom) / ySize, 0.0f, 1.0f);
+      const std::size_t xBin = std::min(
+          static_cast<std::size_t>(normalizedX * kNumXBins), kNumXBins - 1);
+      const std::size_t yBin = std::min(
+          static_cast<std::size_t>(normalizedY * kNumYBins), kNumYBins - 1);
+      const std::size_t bin = yBin * kNumXBins + xBin;
+      if (++crossingsByXY[bin] >= threshold) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace Acts::Experimental

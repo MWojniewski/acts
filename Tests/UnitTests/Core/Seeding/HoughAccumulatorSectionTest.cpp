@@ -130,10 +130,34 @@ BOOST_AUTO_TEST_CASE(is_crossing_inside) {
   std::function<float(float)> l3 = [](float x) { return 0.5f * x - 1.f; };
   std::function<float(float)> l4 = [](float x) { return 1.0f * x - 3.f; };
 
-  BOOST_CHECK(s.isCrossingInside(l1, l2));
-  BOOST_CHECK(!s.isCrossingInside(l2, l3));
-  BOOST_CHECK(!s.isCrossingInside(l1, l3));
-  BOOST_CHECK(!s.isCrossingInside(l4, l3));
+  const auto crossing = s.isCrossingInside(l1, l2);
+  BOOST_CHECK(crossing.crosses);
+  BOOST_CHECK_CLOSE(crossing.x, -4.0f, 1e-5f);
+  BOOST_CHECK_CLOSE(crossing.y, -1.0f, 1e-5f);
+  BOOST_CHECK(!s.isCrossingInside(l2, l3).crosses);
+  BOOST_CHECK(!s.isCrossingInside(l1, l3).crosses);
+  BOOST_CHECK(!s.isCrossingInside(l4, l3).crosses);
+}
+
+BOOST_AUTO_TEST_CASE(pass_intersections_check_requires_local_cluster) {
+  const auto lineFunctor = [](const LineParameters &line, float x) {
+    return line.slope * x + line.intercept;
+  };
+  HoughAccumulatorSection section(8.0f, 6.0f, -4.0f, -3.0f);
+  section.indices() = {0, 1, 2};
+
+  const std::vector<LineParameters> clustered = {
+      {0.0f, 0.0f}, {1.0f, 0.0f}, {2.0f, 0.0f}};
+  BOOST_CHECK(passIntersectionsCheck(section, clustered, lineFunctor, 3));
+
+  const std::vector<LineParameters> spread = {
+      {0.0f, 0.0f}, {1.0f, 2.0f}, {-1.0f, 2.0f}};
+  BOOST_CHECK(!passIntersectionsCheck(section, spread, lineFunctor, 2));
+
+  const std::vector<LineParameters> sameXDifferentY = {
+      {20.0f, -4.0f}, {21.0f, -4.1f}, {22.0f, -4.4f}};
+  BOOST_CHECK(
+      !passIntersectionsCheck(section, sameXDifferentY, lineFunctor, 2));
 }
 
 BOOST_AUTO_TEST_CASE(history_handing) {

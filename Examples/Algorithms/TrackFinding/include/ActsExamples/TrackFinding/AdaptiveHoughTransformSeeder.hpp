@@ -24,14 +24,18 @@
 #include "ActsExamples/Framework/IAlgorithm.hpp"
 #include "ActsExamples/Framework/ProcessCode.hpp"
 
+#include <array>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace ActsExamples {
+
+struct SectionDumper;
 
 // Construct track seeds from space points.
 class AdaptiveHoughTransformSeeder final : public IAlgorithm {
@@ -50,7 +54,7 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
     float qOverPtMinBinSize =
         0.055f;                    // minimal size of pT bin that the
                                    // algorithm should not go beyond (in GeV)
-    float phiMinBinSize = 0.025f;  // minimal size of phi bin that the algorithm
+    float phiMinBinSize = 0.025/2.0f;  // minimal size of phi bin that the algorithm
                                    // should not go beyond
     float zRange = 200;            // range in z
     float cotThetaRange = 10;      // range in cotTheta
@@ -69,7 +73,7 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
                                 // find less solutions
     bool deduplicate = true;    // when adding solutions try avoiding duplicates
 
-    unsigned maxDivision = 6;  // Level of maximal standard section division
+    unsigned maxDivision = 4;  // Level of maximal standard section division
 
     double inverseA =
         1.0 / 3.0e-4;  // Assume B = 2T constant. Can apply corrections to
@@ -181,7 +185,8 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
   /// @param measurements - measurements to fill the stack
   void fillStackPhiSplit(
       std::vector<Acts::Experimental::HoughAccumulatorSection> &stack,
-      const std::vector<PreprocessedMeasurement> &measurements) const;
+      const std::vector<PreprocessedMeasurement> &measurements,
+      SectionDumper *dumper = nullptr) const;
 
   /// @brief process sections on the stack
   /// and qualifying them for further division, discarding them or moving to
@@ -193,7 +198,8 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
   void processStackQOverPtPhi(
       std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
       std::vector<Acts::Experimental::HoughAccumulatorSection> &output,
-      const std::vector<PreprocessedMeasurement> &measurements) const;
+      const std::vector<PreprocessedMeasurement> &measurements,
+      bool useClassicAht, SectionDumper *dumper = nullptr) const;
 
   /// @brief 1D sliding window search for clusters in q/pt - phi space
   /// @param input is the stack of sections to consider in 1D cluster search
@@ -202,7 +208,8 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
   void processQOverPtPhiSlidingWindow(
       const std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
       std::vector<Phase1Candidate> &output,
-      const std::vector<PreprocessedMeasurement> &measurements) const;
+      const std::vector<PreprocessedMeasurement> &measurements,
+      SectionDumper *dumper = nullptr) const;
 
   /// @brief Evaluates lines at discrete check points in q/pT - phi space and
   /// extracts 1D clusters into Phase1Candidates.
@@ -218,7 +225,8 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
       std::span<const float> checkPoints,
       const std::vector<PreprocessedMeasurement> &measurements,
       const LineFunctor &lineFunctor, float maxSpread,
-      std::vector<Phase1Candidate> &output) const;
+      std::vector<Phase1Candidate> &output,
+      SectionDumper *dumper = nullptr) const;
 
   /// @brief process candidates from Phase 1 in z - cot(theta) space
   /// @param input is the vector of Phase 1 candidates to consider
@@ -226,7 +234,8 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
   /// @param measurements are input measurements
   void processStackZCotTheta(
       std::vector<Phase1Candidate> &input, std::vector<SeedCandidate> &output,
-      const std::vector<PreprocessedMeasurement> &measurements) const;
+      const std::vector<PreprocessedMeasurement> &measurements,
+      SectionDumper *dumper = nullptr) const;
 
   /// @brief Evaluates lines at discrete check points in z - cot(theta) space
   /// and extracts radially separated 3-point seed candidates.
@@ -239,15 +248,18 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
   /// @param output output vector of unique 3-point SeedCandidates
   void findClustersZCotTheta(
       const std::vector<unsigned> &indices, std::span<const float> checkPoints,
+      float zMin, float zWidth, float cotThetaMin, float cotThetaWidth,
       const std::vector<PreprocessedMeasurement> &measurements,
       const LineFunctor &lineFunctor, float maxSpread,
       std::unordered_set<std::array<unsigned, 3>, Array3Hash> &uniqueClusters,
-      std::vector<SeedCandidate> &output) const;
+      std::vector<SeedCandidate> &output,
+      SectionDumper *dumper = nullptr) const;
 
   void processStackZCotThetaSplit(
       std::vector<Acts::Experimental::HoughAccumulatorSection> &input,
       std::vector<Acts::Experimental::HoughAccumulatorSection> &output,
-      const std::vector<PreprocessedMeasurement> &measurements) const;
+      const std::vector<PreprocessedMeasurement> &measurements,
+      SectionDumper *dumper = nullptr) const;
 
   /// @brief produce 3 Sp seeds out of solutions
   /// @param seeds output to fill
@@ -278,17 +290,6 @@ class AdaptiveHoughTransformSeeder final : public IAlgorithm {
                                          float arg) {
     return -m.invr * arg + m.z * m.invr;
   };
-
-  /// @brief check if lines intersect in the section
-  /// modifies the section leaving only indices of measurements that do so
-  /// @param section - the section to check
-  /// @param measurements - the measurements that are pointed to by indices in the section
-  /// @param lineFunctor - functions to be used to access line parameters
-  /// @param threshold - the number of lines in the section should be at minimum
-  bool passIntersectionsCheck(
-      const Acts::Experimental::HoughAccumulatorSection &section,
-      const std::vector<PreprocessedMeasurement> &measurements,
-      const LineFunctor &lineFunctor, const unsigned threshold) const;
 
   void deduplicate(
       std::vector<Acts::Experimental::HoughAccumulatorSection> &input) const;
