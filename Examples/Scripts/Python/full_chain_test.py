@@ -508,6 +508,7 @@ def full_chain(args):
                     rho=(0.0 * u.mm, rhoMax),
                     absZ=(0.0 * u.mm, 1.0 * u.m),
                     eta=etaRange,
+                    #absEta=(1.9, 2.6),
                     pt=(150 * u.MeV, None),
                 ),
             )

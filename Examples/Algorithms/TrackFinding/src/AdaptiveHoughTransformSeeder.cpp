@@ -26,6 +26,63 @@
 #include <stdexcept>
 #include <string>
 
+namespace {
+
+float envFloat(const char *name, float fallback) {
+  if (const char *val = std::getenv(name); val != nullptr && *val != '\0') {
+    return std::stof(val);
+  }
+  return fallback;
+}
+
+unsigned envUint(const char *name, unsigned fallback) {
+  if (const char *val = std::getenv(name); val != nullptr && *val != '\0') {
+    return static_cast<unsigned>(std::stoul(val));
+  }
+  return fallback;
+}
+
+struct TuningParams {
+  int nPhiSplits = 215;
+  float wedgeOverlap = 1.05f;
+  float zCoarseBinSize = 121.0f;
+  float cotThetaCoarseBinSize = 10.1f;
+  unsigned crossMinLevel = 3;
+  unsigned crossCountMult = 6;
+  std::size_t crossXBins = 8;
+  std::size_t crossYBins = 2;
+  float sw1SpreadFactor = 0.35f;
+  std::size_t nQOverPtCheckPoints = 1;
+  float sw2SpreadFactor = 1.5f;
+  std::size_t nZCheckPoints = 9;
+  float cotThetaDiffMax = 0.1f;
+};
+
+const TuningParams &getTuning() {
+  static const TuningParams kParams = []() {
+    TuningParams p;
+    p.nPhiSplits = static_cast<int>(envUint("AHT_N_PHI_SPLITS", 215));
+    p.wedgeOverlap = envFloat("AHT_WEDGE_OVERLAP", 1.05f);
+    p.zCoarseBinSize = envFloat("AHT_Z_COARSE_BIN", 121.0f);
+    p.cotThetaCoarseBinSize = envFloat("AHT_COT_COARSE_BIN", 10.1f);
+    p.crossMinLevel = envUint("AHT_CROSS_MIN_LVL", 3);
+    p.crossCountMult = envUint("AHT_CROSS_COUNT_MULT", 6);
+    p.crossXBins = static_cast<std::size_t>(envUint("AHT_CROSS_XBINS", 8));
+    p.crossYBins = static_cast<std::size_t>(envUint("AHT_CROSS_YBINS", 2));
+    p.sw1SpreadFactor = envFloat("AHT_SW1_SPREAD_FACTOR", 0.35f);
+    p.nQOverPtCheckPoints =
+        std::max<std::size_t>(1, envUint("AHT_SW1_N_CHECKPOINTS", 1));
+    p.sw2SpreadFactor = envFloat("AHT_SW2_SPREAD_FACTOR", 1.5f);
+    p.nZCheckPoints =
+        std::max<std::size_t>(1, envUint("AHT_SW2_N_CHECKPOINTS", 9));
+    p.cotThetaDiffMax = envFloat("AHT_COT_DIFF_MAX", 0.1f);
+    return p;
+  }();
+  return kParams;
+}
+
+}  // namespace
+
 namespace ActsExamples {
 
 struct SectionDumper {
@@ -182,7 +239,12 @@ AdaptiveHoughTransformSeeder::AdaptiveHoughTransformSeeder(
     throw std::invalid_argument(
         "AdaptiveHoughTransformSeeder: Output seeds collection name empty");
   }
-
+  m_cfg.phiMinBinSize = envFloat("AHT_PHI_MIN_BIN", m_cfg.phiMinBinSize);
+  m_cfg.qOverPtMinBinSize =
+      envFloat("AHT_QOVERPT_MIN_BIN", m_cfg.qOverPtMinBinSize);
+  m_cfg.cotThetaMinBinSize =
+      envFloat("AHT_COT_MIN_BIN", m_cfg.cotThetaMinBinSize);
+  m_cfg.maxDivision = envUint("AHT_MAX_DIVISION", m_cfg.maxDivision);
   m_inputSpacePoints.initialize(m_cfg.inputSpacePoints);
   m_outputSeeds.initialize(m_cfg.outputSeeds);
 }
@@ -344,9 +406,10 @@ void AdaptiveHoughTransformSeeder::fillStackPhiSplit(
     const std::vector<PreprocessedMeasurement> &measurements,
     SectionDumper *dumper) const {
   // Acts::ScopedTimer st("splitInQuadrants", logger());
-  const int nSplits = 215;
+  const auto &tuning = getTuning();
+  const int nSplits = tuning.nPhiSplits;
   const auto wedgeWidth = static_cast<float>(2.0 * std::numbers::pi / nSplits);
-  constexpr float wedgeOverlap = 1.05f;
+  const float wedgeOverlap = tuning.wedgeOverlap;
 
   // Create the empty phi wedges.
   stack.reserve(nSplits);
@@ -438,6 +501,7 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
   }
 
   if (useClassicAht) {
+    const auto &tuning = getTuning();
     struct Stats {
       double drilledArea{};
       double acceptedArea{};
@@ -454,7 +518,7 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
     opt.yMinBinSize = m_cfg.qOverPtMinBinSize;
     opt.lineFunctor = m_qOverPtPhiLineParams;
     opt.decisionFunctor =
-        [this, &sStat, &cfg = m_cfg, &measurements, dumper](
+        [this, &sStat, &cfg = m_cfg, &tuning, &measurements, dumper](
             const Acts::Experimental::HoughAccumulatorSection &section,
             const std::vector<PreprocessedMeasurement> &) {
           using enum HoughAccumulatorSection::Decision;
@@ -481,11 +545,11 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
             return Discard;
           }
 
-          if (section.divisionLevel() >= 3 &&
-              section.count() < 6 * cfg.threshold &&
+          if (section.divisionLevel() >= tuning.crossMinLevel &&
+              section.count() < tuning.crossCountMult * cfg.threshold &&
               !Acts::Experimental::passIntersectionsCheck(
                   section, measurements, m_qOverPtPhiLineParams,
-                  cfg.threshold)) {
+                  cfg.threshold, tuning.crossXBins, tuning.crossYBins)) {
             sStat[section.divisionLevel()].discardedByCrossingCut += 1;
             maybeDump("Discard");
             return Discard;
@@ -526,11 +590,11 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
                  << output.size() << " solutions, included measurements "
                  << nl);
     ACTS_VERBOSE("size " << sStat.size());
-    ACTS_INFO("===========================================================");
-    ACTS_INFO(" [Q/pT - Phi] process stats ");
-    ACTS_INFO("===========================================================");
+    ACTS_VERBOSE("===========================================================");
+    ACTS_VERBOSE(" [Q/pT - Phi] process stats ");
+    ACTS_VERBOSE("===========================================================");
     for (const auto &[div, stats] : sStat) {
-      ACTS_INFO("Lvl: " << div
+      ACTS_VERBOSE("Lvl: " << div
                            << " | Cut(Thresh): " << stats.discardedByThresholdCut
                            << " | Cut(Cross): " << stats.discardedByCrossingCut
                            << " | Area(Drill): " << stats.drilledArea
@@ -543,7 +607,7 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
                            << stats.nAcceptedSections
                            << " | nLines(Accept): " << stats.nAcceptedLines);
     }
-    ACTS_INFO("===========================================================");
+    ACTS_VERBOSE("===========================================================");
     return;
   }
 
@@ -709,6 +773,9 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
   std::vector<LinePoint> xVals;
   xVals.reserve(cnt);
 
+  const std::size_t sectionOutputStart = output.size();
+  const bool deduplicateWithinSection = checkPoints.size() > 1;
+
   // Slice horizontally at fixed y = q/pT and evaluate x = phi intersections
   for (float yCheck : checkPoints) {
     xVals.clear();
@@ -736,6 +803,23 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
         clusteredIndices.reserve(end - start);
         for (unsigned k = start; k < end; ++k) {
           clusteredIndices.push_back(xVals[k].idx);
+        }
+
+        // Avoid sending duplicate identical clusters from multiple check points
+        // within the same leaf section into Phase 2.
+        if (deduplicateWithinSection) {
+          std::sort(clusteredIndices.begin(), clusteredIndices.end());
+          bool isDuplicate = false;
+          for (std::size_t idx = sectionOutputStart; idx < output.size();
+               ++idx) {
+            if (output[idx].indices == clusteredIndices) {
+              isDuplicate = true;
+              break;
+            }
+          }
+          if (isDuplicate) {
+            break;
+          }
         }
 
         Phase1Candidate candidate;
@@ -767,11 +851,13 @@ void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
     std::vector<Phase1Candidate> &output,
     const std::vector<PreprocessedMeasurement> &measurements,
     SectionDumper *dumper) const {
-  output.reserve(input.size());
-
-  const float maxXSpread = m_cfg.phiMinBinSize * 0.35f;
+  const auto &tuning = getTuning();
+  const float maxXSpread = m_cfg.phiMinBinSize * tuning.sw1SpreadFactor;
   const unsigned reqLines = m_cfg.threshold;
-  constexpr std::size_t kNumCheckPoints = 1;
+  const std::size_t nCheckPoints = tuning.nQOverPtCheckPoints;
+
+  output.reserve(input.size());
+  std::vector<float> checkPoints(nCheckPoints);
 
   for (const auto &section : input) {
     if (section.count() < reqLines) {
@@ -781,11 +867,14 @@ void AdaptiveHoughTransformSeeder::processQOverPtPhiSlidingWindow(
     const float yBottom = section.yBegin();
     const float yTop = yBottom + section.ySize();
 
-    // Since sections entering this step are already subdivided down to
-    // phiMinBinSize x qOverPtMinBinSize, evaluating at the y = q/pT midpoint
-    // accurately captures the crossing bundle.
-    const std::array<float, kNumCheckPoints> checkPoints = {
-        std::lerp(yBottom, yTop, 0.5f)};
+    // Place check points at the midpoints of nCheckPoints equal sub-intervals
+    // in q/pT (exact midpoint for nCheckPoints == 1; avoids duplicating shared
+    // boundaries with adjacent q/pT leaf sections for nCheckPoints > 1).
+    for (std::size_t i = 0; i < nCheckPoints; ++i) {
+      const float t =
+          (static_cast<float>(i) + 0.5f) / static_cast<float>(nCheckPoints);
+      checkPoints[i] = std::lerp(yBottom, yTop, t);
+    }
 
     findClustersQOverPtPhi(section, checkPoints, measurements,
                            m_phiQOverPtLineParams, maxXSpread, output, dumper);
@@ -815,6 +904,7 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
     std::vector<SeedCandidate> &output, SectionDumper *dumper) const {
   const unsigned cnt = indices.size();
   const unsigned reqLines = m_cfg.threshold;
+  const float cotThetaDiffMax = getTuning().cotThetaDiffMax;
 
   if (cnt < reqLines) {
     return;
@@ -888,7 +978,7 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
                 static_cast<float>((mMid.z - minZ) / (mMid.r - minR));
             const auto cotTheta12 =
                 static_cast<float>((maxZ - mMid.z) / (maxR - mMid.r));
-            if (std::abs(cotTheta01 - cotTheta12) <= 0.1f) {
+            if (std::abs(cotTheta01 - cotTheta12) <= cotThetaDiffMax) {
               validRSpread = true;
               idxMid = j;
               break;
@@ -931,9 +1021,11 @@ void AdaptiveHoughTransformSeeder::processStackZCotTheta(
   // Hash set to root out duplicate triplets across candidates and check points
   std::unordered_set<std::array<unsigned, 3>, Array3Hash> uniqueClusters;
 
-  const float maxYSpread = m_cfg.cotThetaMinBinSize * 1.5f;
+  const auto &tuning = getTuning();
+  const float maxYSpread = m_cfg.cotThetaMinBinSize * tuning.sw2SpreadFactor;
   const unsigned reqLines = m_cfg.threshold;
-  constexpr std::size_t kNumCheckPoints = 9;
+  const std::size_t nCheckPoints = tuning.nZCheckPoints;
+  std::vector<float> checkPoints(nCheckPoints);
 
   for (const auto &candidate : input) {
     if (candidate.indices.size() < reqLines) {
@@ -943,12 +1035,14 @@ void AdaptiveHoughTransformSeeder::processStackZCotTheta(
     const float xLeft = candidate.zMin;
     const float xRight = xLeft + candidate.zWidth;
 
-    // Sweeping across 9 evenly spaced z check points ensures we sample close to
+    // Sweeping across evenly spaced z check points ensures we sample close to
     // the true track vertex z, where lines converge tightly in cot(theta).
-    std::array<float, kNumCheckPoints> checkPoints{};
-    for (std::size_t i = 0; i < kNumCheckPoints; ++i) {
-      checkPoints[i] = std::lerp(xLeft, xRight,
-                                 static_cast<float>(i) / (kNumCheckPoints - 1));
+    for (std::size_t i = 0; i < nCheckPoints; ++i) {
+      const float t =
+          nCheckPoints > 1
+              ? static_cast<float>(i) / static_cast<float>(nCheckPoints - 1)
+              : 0.5f;
+      checkPoints[i] = std::lerp(xLeft, xRight, t);
     }
 
     // Perform 1D cluster search in z - cot(theta) space
@@ -972,9 +1066,11 @@ void AdaptiveHoughTransformSeeder::processStackZCotThetaSplit(
     std::vector<Acts::Experimental::HoughAccumulatorSection> &output,
     const std::vector<PreprocessedMeasurement> &measurements,
     SectionDumper *dumper) const {
+  output.clear();
+  const auto &tuning = getTuning();
   ExplorationOptions opt;
-  opt.xMinBinSize = 121.0f * Acts::UnitConstants::mm;
-  opt.yMinBinSize = 10.1f;
+  opt.xMinBinSize = tuning.zCoarseBinSize * Acts::UnitConstants::mm;
+  opt.yMinBinSize = tuning.cotThetaCoarseBinSize;
   opt.lineFunctor = m_zCotThetaLineParams;
   opt.decisionFunctor =
       [&cfg = m_cfg, &opt](
@@ -992,7 +1088,24 @@ void AdaptiveHoughTransformSeeder::processStackZCotThetaSplit(
         return Drill;
       };
 
-  exploreHoughParametersSpace(input, measurements, opt, output);
+  std::vector<Acts::Experimental::HoughAccumulatorSection> toExplore;
+  toExplore.reserve(input.size());
+  for (auto &section : input) {
+    if (section.count() < m_cfg.threshold) {
+      continue;
+    }
+    if (section.xSize() <= opt.xMinBinSize &&
+        section.ySize() <= opt.yMinBinSize) {
+      output.push_back(std::move(section));
+    } else {
+      toExplore.push_back(std::move(section));
+    }
+  }
+
+  if (!toExplore.empty()) {
+    exploreHoughParametersSpace(toExplore, measurements, opt, output);
+  }
+
   const unsigned nl = std::accumulate(
       output.begin(), output.end(), 0,
       [](unsigned sum, const Acts::Experimental::HoughAccumulatorSection &s) {
@@ -1022,6 +1135,7 @@ void AdaptiveHoughTransformSeeder::makeSeeds(
     SeedContainer &seeds, const std::vector<SeedCandidate> &solutions,
     const std::vector<PreprocessedMeasurement> &measurements) const {
   const SpacePointContainer &spacePoints = seeds.spacePointContainer();
+  const float cotThetaDiffMax = getTuning().cotThetaDiffMax;
 
   unsigned int skippedCandidatesCounter = 0;
 
@@ -1058,7 +1172,7 @@ void AdaptiveHoughTransformSeeder::makeSeeds(
                                                  (sp[1]->r() - sp[0]->r()));
     auto cotThetaEstimate12 = static_cast<float>((sp[2]->z() - sp[1]->z()) /
                                                  (sp[2]->r() - sp[1]->r()));
-    if (std::abs(cotThetaEstimate01 - cotThetaEstimate12) > 0.1f) {
+    if (std::abs(cotThetaEstimate01 - cotThetaEstimate12) > cotThetaDiffMax) {
       ACTS_VERBOSE("Large difference in cotTheta " << cotThetaEstimate01 << " "
                                                    << cotThetaEstimate12);
       continue;

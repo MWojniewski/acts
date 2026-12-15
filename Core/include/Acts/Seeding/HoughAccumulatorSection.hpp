@@ -424,16 +424,21 @@ template <typename Measurement, typename Functor>
 bool passIntersectionsCheck(const HoughAccumulatorSection &section,
                             const std::vector<Measurement> &measurements,
                             const Functor &lineFunctor,
-                            const std::uint32_t threshold) {
+                            const std::uint32_t threshold,
+                            const std::size_t numXBins = 8,
+                            const std::size_t numYBins = 2) {
   const std::size_t count = section.count();
-  constexpr std::size_t kNumXBins = 8;
-  constexpr std::size_t kNumYBins = 2;
+  constexpr std::size_t kMaxXBins = 32;
+  constexpr std::size_t kMaxYBins = 16;
+  const std::size_t xBins = std::clamp<std::size_t>(numXBins, 1, kMaxXBins);
+  const std::size_t yBins = std::clamp<std::size_t>(numYBins, 1, kMaxYBins);
+
   const float xLeft = section.xBegin();
   const float xSize = section.xSize();
   const float yBottom = section.yBegin();
   const float ySize = section.ySize();
   const auto &indices = section.indices();
-  std::array<std::uint32_t, kNumXBins * kNumYBins> crossingsByXY{};
+  std::array<std::uint32_t, kMaxXBins * kMaxYBins> crossingsByXY{};
 
   if (threshold == 0) {
     return true;
@@ -457,11 +462,11 @@ bool passIntersectionsCheck(const HoughAccumulatorSection &section,
           std::clamp((crossing.x - xLeft) / xSize, 0.0f, 1.0f);
       const float normalizedY =
           std::clamp((crossing.y - yBottom) / ySize, 0.0f, 1.0f);
-      const std::size_t xBin = std::min(
-          static_cast<std::size_t>(normalizedX * kNumXBins), kNumXBins - 1);
-      const std::size_t yBin = std::min(
-          static_cast<std::size_t>(normalizedY * kNumYBins), kNumYBins - 1);
-      const std::size_t bin = yBin * kNumXBins + xBin;
+      const std::size_t xBin =
+          std::min(static_cast<std::size_t>(normalizedX * xBins), xBins - 1);
+      const std::size_t yBin =
+          std::min(static_cast<std::size_t>(normalizedY * yBins), yBins - 1);
+      const std::size_t bin = yBin * xBins + xBin;
       if (++crossingsByXY[bin] >= threshold) {
         return true;
       }
