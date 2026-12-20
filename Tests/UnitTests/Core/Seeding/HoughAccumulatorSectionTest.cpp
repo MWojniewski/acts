@@ -160,6 +160,19 @@ BOOST_AUTO_TEST_CASE(pass_intersections_check_requires_local_cluster) {
       !passIntersectionsCheck(section, sameXDifferentY, lineFunctor, 2));
 }
 
+BOOST_AUTO_TEST_CASE(pass_intersections_check_supports_z_cot_theta_binning) {
+  const auto lineFunctor = [](const LineParameters &line, float z) {
+    return line.slope * z + line.intercept;
+  };
+  HoughAccumulatorSection section(400.0f, 5.0f, -200.0f, -2.5f);
+  section.indices() = {0, 1, 2};
+  const std::vector<LineParameters> measurements = {
+      {-0.01f, 0.0f}, {-0.02f, 0.0f}, {-0.03f, 0.0f}};
+
+  BOOST_CHECK(
+      passIntersectionsCheck(section, measurements, lineFunctor, 3, 4, 4));
+}
+
 BOOST_AUTO_TEST_CASE(history_handing) {
   HoughAccumulatorSection s;
   s.setHistory(2, 0.6f);  // 2 is index

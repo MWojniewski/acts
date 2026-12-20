@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include <span>
 
 namespace Acts::Experimental {
 
@@ -421,23 +422,20 @@ void exploreHoughParametersSpace(
 /// @param threshold - number of crossing pairs required in one x/y bin
 /// @return true if the check passes
 template <typename Measurement, typename Functor>
-bool passIntersectionsCheck(const HoughAccumulatorSection &section,
+bool passIntersectionsCheck(float xLeft, float xSize, float yBottom,
+                            float ySize,
+                            std::span<const std::uint32_t> indices,
                             const std::vector<Measurement> &measurements,
                             const Functor &lineFunctor,
                             const std::uint32_t threshold,
                             const std::size_t numXBins = 8,
                             const std::size_t numYBins = 2) {
-  const std::size_t count = section.count();
+  const std::size_t count = indices.size();
   constexpr std::size_t kMaxXBins = 32;
   constexpr std::size_t kMaxYBins = 16;
   const std::size_t xBins = std::clamp<std::size_t>(numXBins, 1, kMaxXBins);
   const std::size_t yBins = std::clamp<std::size_t>(numYBins, 1, kMaxYBins);
 
-  const float xLeft = section.xBegin();
-  const float xSize = section.xSize();
-  const float yBottom = section.yBegin();
-  const float ySize = section.ySize();
-  const auto &indices = section.indices();
   std::array<std::uint32_t, kMaxXBins * kMaxYBins> crossingsByXY{};
 
   if (threshold == 0) {
@@ -447,13 +445,16 @@ bool passIntersectionsCheck(const HoughAccumulatorSection &section,
     return false;
   }
 
+  // Lightweight bounds-only section (empty vectors -> zero heap allocations)
+  const HoughAccumulatorSection bounds(xSize, ySize, xLeft, yBottom);
+
   for (std::size_t i = 0; i < count; ++i) {
     const auto &m1 = measurements[indices[i]];
     const auto line1 = [&](float x) { return lineFunctor(m1, x); };
     for (std::size_t j = i + 1; j < count; ++j) {
       const auto &m2 = measurements[indices[j]];
       const auto line2 = [&](float x) { return lineFunctor(m2, x); };
-      const auto crossing = section.isCrossingInside(line1, line2);
+      const auto crossing = bounds.isCrossingInside(line1, line2);
       if (!crossing.crosses) {
         continue;
       }
@@ -473,6 +474,19 @@ bool passIntersectionsCheck(const HoughAccumulatorSection &section,
     }
   }
   return false;
+}
+
+template <typename Measurement, typename Functor>
+bool passIntersectionsCheck(const HoughAccumulatorSection &section,
+                            const std::vector<Measurement> &measurements,
+                            const Functor &lineFunctor,
+                            const std::uint32_t threshold,
+                            const std::size_t numXBins = 8,
+                            const std::size_t numYBins = 2) {
+  return passIntersectionsCheck(section.xBegin(), section.xSize(),
+                                section.yBegin(), section.ySize(),
+                                section.indices(), measurements, lineFunctor,
+                                threshold, numXBins, numYBins);
 }
 
 }  // namespace Acts::Experimental

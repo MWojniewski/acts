@@ -25,6 +25,8 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <span>
 
 namespace {
 
@@ -51,6 +53,8 @@ struct TuningParams {
   unsigned crossCountMult = 6;
   std::size_t crossXBins = 8;
   std::size_t crossYBins = 2;
+  std::size_t crossZBins = 4;
+  std::size_t crossCotThetaBins = 4;
   float sw1SpreadFactor = 0.35f;
   std::size_t nQOverPtCheckPoints = 1;
   float sw2SpreadFactor = 1.5f;
@@ -69,6 +73,9 @@ const TuningParams &getTuning() {
     p.crossCountMult = envUint("AHT_CROSS_COUNT_MULT", 6);
     p.crossXBins = static_cast<std::size_t>(envUint("AHT_CROSS_XBINS", 8));
     p.crossYBins = static_cast<std::size_t>(envUint("AHT_CROSS_YBINS", 2));
+    p.crossZBins = static_cast<std::size_t>(envUint("AHT_CROSS_ZBINS", 4));
+    p.crossCotThetaBins =
+        static_cast<std::size_t>(envUint("AHT_CROSS_COTBINS", 4));
     p.sw1SpreadFactor = envFloat("AHT_SW1_SPREAD_FACTOR", 0.35f);
     p.nQOverPtCheckPoints =
         std::max<std::size_t>(1, envUint("AHT_SW1_N_CHECKPOINTS", 1));
@@ -88,6 +95,7 @@ namespace ActsExamples {
 struct SectionDumper {
   bool enabled = false;
   int maxPerBucket = 4;
+  int maxPhase1PerBucket = 20;
   float targetPhiMin = 0.0f;
   bool hasTargetPhi = false;
   std::ofstream sectionsOut;
@@ -115,6 +123,10 @@ struct SectionDumper {
     if (const char *maxEnv = std::getenv("AHT_DUMP_MAX_PER_LEVEL");
         maxEnv != nullptr && *maxEnv != '\0') {
       maxPerBucket = std::max(1, std::stoi(maxEnv));
+    }
+    if (const char *maxEnv = std::getenv("AHT_DUMP_PHASE1_MAX_PER_LEVEL");
+        maxEnv != nullptr && *maxEnv != '\0') {
+      maxPhase1PerBucket = std::max(1, std::stoi(maxEnv));
     }
 
     const std::filesystem::path outDir(dirEnv);
@@ -153,13 +165,16 @@ struct SectionDumper {
     enabled = sectionsOut.is_open();
   }
 
-  bool canDump(const std::string &stage, int level) const {
+  bool canDump(const std::string &stage, int level,
+               const std::string &space = "") const {
     if (!enabled) {
       return false;
     }
-    const std::string key = stage + "_L" + std::to_string(level);
+    const std::string key = stage + "_L" + std::to_string(level) + "_" + space;
     auto it = bucketCounts.find(key);
-    return it == bucketCounts.end() || it->second < maxPerBucket;
+    const bool isPhase1 = stage == "aht_phase1" || stage == "analytical_phase1";
+    const int limit = isPhase1 ? maxPhase1PerBucket : maxPerBucket;
+    return it == bucketCounts.end() || it->second < limit;
   }
 
   static void writeUnsignedArray(std::ofstream &os,
@@ -193,10 +208,10 @@ struct SectionDumper {
                    bool hasWindow = false, float winCheck = 0.0f,
                    float winLow = 0.0f, float winHigh = 0.0f,
                    std::span<const unsigned> selectedIndices = {}) {
-    if (!canDump(stage, level)) {
+    if (!canDump(stage, level, space)) {
       return;
     }
-    const std::string key = stage + "_L" + std::to_string(level);
+    const std::string key = stage + "_L" + std::to_string(level) + "_" + space;
     const int seqId = bucketCounts[key]++;
 
     sectionsOut << "{"
@@ -222,6 +237,18 @@ struct SectionDumper {
     sectionsOut << ",\"selected_indices\":";
     writeUnsignedArray(sectionsOut, selectedIndices);
     sectionsOut << "}\n";
+  }
+
+  void dumpPhase1Section(const std::string &stage, int level, float phiMin,
+                         float phiMax, float qOverPtMin, float qOverPtMax,
+                         float zMin, float zMax, float cotThetaMin,
+                         float cotThetaMax, std::span<const unsigned> indices,
+                         const std::string &decision = "", int gridNx = 0,
+                         int gridNy = 0) {
+    dumpSection(stage, level, "phi_qOverPt", phiMin, phiMax, qOverPtMin,
+                qOverPtMax, indices, decision, gridNx, gridNy);
+    dumpSection(stage, level, "z_cotTheta", zMin, zMax, cotThetaMin,
+                cotThetaMax, indices, decision);
   }
 };
 
@@ -301,13 +328,11 @@ ProcessCode AdaptiveHoughTransformSeeder::execute(
   std::vector<Acts::Experimental::HoughAccumulatorSection> stack2;
   processStackZCotThetaSplit(stack1, stack2, measurements, dumperPtr);
   sizes.push_back(stack2.size());
-  if (m_cfg.doSecondPhase) {
-    for (auto &section : stack2) {
-      section.setHistory(zSplitMinIndex, section.xBegin());
-      section.setHistory(zSplitWidthIndex, section.xSize());
-      section.setHistory(cotThetaSplitMinIndex, section.yBegin());
-      section.setHistory(cotThetaSplitWidthIndex, section.ySize());
-    }
+  for (auto &section : stack2) {
+    section.setHistory(zSplitMinIndex, section.xBegin());
+    section.setHistory(zSplitWidthIndex, section.xSize());
+    section.setHistory(cotThetaSplitMinIndex, section.yBegin());
+    section.setHistory(cotThetaSplitWidthIndex, section.ySize());
   }
   const auto t3 = Clock::now();
 
@@ -529,12 +554,18 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
                  std::abs(section.history(phiSplitMinIndex) -
                           dumper->targetPhiMin) <= 1e-5f)) {
               const int lvl = section.divisionLevel();
-              if (dumper->canDump("aht_phase1", lvl)) {
-                dumper->dumpSection(
-                    "aht_phase1", lvl, "phi_qOverPt", section.xBegin(),
+              if (dumper->canDump("aht_phase1", lvl, "phi_qOverPt")) {
+                dumper->dumpPhase1Section(
+                    "aht_phase1", lvl, section.xBegin(),
                     section.xBegin() + section.xSize(), section.yBegin(),
-                    section.yBegin() + section.ySize(), section.indices(),
-                    decisionStr);
+                    section.yBegin() + section.ySize(),
+                    section.history(zSplitMinIndex),
+                    section.history(zSplitMinIndex) +
+                        section.history(zSplitWidthIndex),
+                    section.history(cotThetaSplitMinIndex),
+                    section.history(cotThetaSplitMinIndex) +
+                        section.history(cotThetaSplitWidthIndex),
+                    section.indices(), decisionStr);
               }
             }
           };
@@ -546,16 +577,31 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
           }
 
           if (section.divisionLevel() >= tuning.crossMinLevel &&
-              section.count() < tuning.crossCountMult * cfg.threshold &&
-              !Acts::Experimental::passIntersectionsCheck(
-                  section, measurements, m_qOverPtPhiLineParams,
-                  cfg.threshold, tuning.crossXBins, tuning.crossYBins)) {
-            sStat[section.divisionLevel()].discardedByCrossingCut += 1;
-            maybeDump("Discard");
-            return Discard;
+              section.count() < tuning.crossCountMult * cfg.threshold) {
+            const bool passes =
+                Acts::Experimental::passIntersectionsCheck(
+                    section, measurements, m_qOverPtPhiLineParams,
+                    cfg.threshold, tuning.crossXBins, tuning.crossYBins) &&
+                Acts::Experimental::passIntersectionsCheck(
+                    section.history(zSplitMinIndex),
+                    section.history(zSplitWidthIndex),
+                    section.history(cotThetaSplitMinIndex),
+                    section.history(cotThetaSplitWidthIndex),
+                    section.indices(), measurements, m_zCotThetaLineParams,
+                    cfg.threshold, tuning.crossZBins, tuning.crossCotThetaBins);
+
+            if (!passes) {
+              sStat[section.divisionLevel()].discardedByCrossingCut += 1;
+              maybeDump("Discard");
+              return Discard;
+            }
           }
 
-          if (section.divisionLevel() < cfg.maxDivision) {
+          const bool canSplitFurther =
+              section.xSize() > cfg.phiMinBinSize ||
+              section.ySize() > cfg.qOverPtMinBinSize;
+
+          if (section.divisionLevel() < cfg.maxDivision && canSplitFurther) {
             sStat[section.divisionLevel()].nDrilledSectionsStandard++;
             sStat[section.divisionLevel()].drilledArea +=
                 section.xSize() * section.ySize();
@@ -647,15 +693,20 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
          std::abs(section.history(phiSplitMinIndex) - dumper->targetPhiMin) <=
              1e-5f);
 
-    if (dumpThisSection) {
-      dumper->dumpSection("analytical_phase1", 0, "phi_qOverPt",
-                          section.xBegin(), section.xBegin() + section.xSize(),
-                          section.yBegin(), section.yBegin() + section.ySize(),
-                          section.indices(), "AnalyticalGrid", nx, ny);
-    }
-
     const float x0 = section.xBegin();
     const float y0 = section.yBegin();
+    const std::size_t sectionOutputBegin = output.size();
+    if (dumpThisSection) {
+      dumper->dumpPhase1Section(
+          "analytical_phase1", 0, x0, x0 + section.xSize(), y0,
+          y0 + section.ySize(), section.history(zSplitMinIndex),
+          section.history(zSplitMinIndex) + section.history(zSplitWidthIndex),
+          section.history(cotThetaSplitMinIndex),
+          section.history(cotThetaSplitMinIndex) +
+              section.history(cotThetaSplitWidthIndex),
+          section.indices(), "AnalyticalGrid", nx, ny);
+    }
+
     const double dY0 = static_cast<double>(y0);
 
     for (int ix = 0; ix < nx; ++ix) {
@@ -721,12 +772,59 @@ void AdaptiveHoughTransformSeeder::processStackQOverPtPhi(
         leaf.setHistory(cotThetaSplitWidthIndex,
                         section.history(cotThetaSplitWidthIndex));
         leaf.setDivisionLevel(totalLevels);
+      }
+    }
 
-        if (dumpThisSection) {
-          dumper->dumpSection("analytical_phase1", totalLevels, "phi_qOverPt",
-                              leaf.xBegin(), leaf.xBegin() + leaf.xSize(),
-                              leaf.yBegin(), leaf.yBegin() + leaf.ySize(),
-                              leaf.indices(), "Accept");
+    if (dumpThisSection && totalLevels > 0) {
+      const std::size_t leafCount = output.size() - sectionOutputBegin;
+      const std::size_t nSamples =
+          std::min<std::size_t>(dumper->maxPhase1PerBucket, leafCount);
+      for (int level = 1; level <= totalLevels && nSamples > 0; ++level) {
+        const int levelNx = 1 << std::min(level, kx + extraDivs);
+        const int levelNy = 1 << std::min(level, ky + extraDivs);
+        const float levelDx = xSize0 / static_cast<float>(levelNx);
+        const float levelDy = ySize0 / static_cast<float>(levelNy);
+        std::vector<std::pair<int, int>> sampledCells;
+        sampledCells.reserve(nSamples);
+
+        for (std::size_t sample = 0; sample < nSamples; ++sample) {
+          const std::size_t leafOffset =
+              nSamples == 1 ? 0 : sample * (leafCount - 1) / (nSamples - 1);
+          const auto &leaf = output[sectionOutputBegin + leafOffset];
+          const int leafX = std::clamp(
+              static_cast<int>(std::lround((leaf.xBegin() - x0) / dx)), 0,
+              nx - 1);
+          const int leafY = std::clamp(
+              static_cast<int>(std::lround((leaf.yBegin() - y0) / dy)), 0,
+              ny - 1);
+          const std::pair<int, int> cell = {leafX / (nx / levelNx),
+                                            leafY / (ny / levelNy)};
+          if (std::ranges::find(sampledCells, cell) == sampledCells.end()) {
+            sampledCells.push_back(cell);
+          }
+        }
+
+        for (const auto &[cellX, cellY] : sampledCells) {
+          const float cellXMin = x0 + static_cast<float>(cellX) * levelDx;
+          const float cellYMin = y0 + static_cast<float>(cellY) * levelDy;
+          Acts::Experimental::HoughAccumulatorSection sampleSection(
+              levelDx, levelDy, cellXMin, cellYMin);
+          for (unsigned measIdx : section.indices()) {
+            const auto &measurement = measurements[measIdx];
+            if (sampleSection.isLineInside(std::bind_front(
+                    m_qOverPtPhiLineParams, std::cref(measurement)))) {
+              sampleSection.indices().push_back(measIdx);
+            }
+          }
+          dumper->dumpPhase1Section(
+              "analytical_phase1", level, cellXMin, cellXMin + levelDx,
+              cellYMin, cellYMin + levelDy, section.history(zSplitMinIndex),
+              section.history(zSplitMinIndex) +
+                  section.history(zSplitWidthIndex),
+              section.history(cotThetaSplitMinIndex),
+              section.history(cotThetaSplitMinIndex) +
+                  section.history(cotThetaSplitWidthIndex),
+              sampleSection.indices(), "AnalyticalLevel");
         }
       }
     }
@@ -829,7 +927,8 @@ void AdaptiveHoughTransformSeeder::findClustersQOverPtPhi(
         candidate.cotThetaMin = section.history(cotThetaSplitMinIndex);
         candidate.cotThetaWidth = section.history(cotThetaSplitWidthIndex);
 
-        if (dumper != nullptr && dumper->canDump("sw_phase1", 0)) {
+        if (dumper != nullptr &&
+            dumper->canDump("sw_phase1", 0, "phi_qOverPt")) {
           dumper->dumpSection(
               "sw_phase1", 0, "phi_qOverPt", section.xBegin(),
               section.xBegin() + section.xSize(), section.yBegin(),
@@ -998,7 +1097,8 @@ void AdaptiveHoughTransformSeeder::findClustersZCotTheta(
         std::sort(clusteredIndices.begin(), clusteredIndices.end());
 
         if (uniqueClusters.insert(clusteredIndices).second) {
-          if (dumper != nullptr && dumper->canDump("sw_phase2", 0)) {
+          if (dumper != nullptr &&
+              dumper->canDump("sw_phase2", 0, "z_cotTheta")) {
             dumper->dumpSection("sw_phase2", 0, "z_cotTheta", zMin,
                                 zMin + zWidth, cotThetaMin,
                                 cotThetaMin + cotThetaWidth, indices, "Accept",
@@ -1032,16 +1132,33 @@ void AdaptiveHoughTransformSeeder::processStackZCotTheta(
       continue;
     }
 
+    if (dumper != nullptr &&
+        dumper->canDump("sw_phase2_input", 0, "z_cotTheta")) {
+      dumper->dumpSection("sw_phase2_input", 0, "z_cotTheta", candidate.zMin,
+                          candidate.zMin + candidate.zWidth,
+                          candidate.cotThetaMin,
+                          candidate.cotThetaMin + candidate.cotThetaWidth,
+                          candidate.indices, "BeforeTripletSearch");
+    }
+
     const float xLeft = candidate.zMin;
     const float xRight = xLeft + candidate.zWidth;
 
     // Sweeping across evenly spaced z check points ensures we sample close to
     // the true track vertex z, where lines converge tightly in cot(theta).
+    constexpr float kWarpAlpha = 0.4f;
+    const bool warpAroundZero = std::abs(xLeft + xRight) < 1e-3f;
     for (std::size_t i = 0; i < nCheckPoints; ++i) {
-      const float t =
-          nCheckPoints > 1
-              ? static_cast<float>(i) / static_cast<float>(nCheckPoints - 1)
-              : 0.5f;
+      float t = 0.5f;
+      if (warpAroundZero) {
+        const float u = 2.0f * (static_cast<float>(i) + 0.5f) /
+                            static_cast<float>(nCheckPoints) -
+                        1.0f;
+        const float s = (1.0f - kWarpAlpha) * u + kWarpAlpha * u * u * u;
+        t = 0.5f * (1.0f + s);
+      } else if (nCheckPoints > 1) {
+        t = static_cast<float>(i) / static_cast<float>(nCheckPoints - 1);
+      }
       checkPoints[i] = std::lerp(xLeft, xRight, t);
     }
 
@@ -1124,7 +1241,7 @@ void AdaptiveHoughTransformSeeder::processStackZCotThetaSplit(
       dumper->dumpSection("zCotSplit", 0, "z_cotTheta", sec.xBegin(),
                           sec.xBegin() + sec.xSize(), sec.yBegin(),
                           sec.yBegin() + sec.ySize(), sec.indices());
-      if (!dumper->canDump("zCotSplit", 0)) {
+      if (!dumper->canDump("zCotSplit", 0, "z_cotTheta")) {
         break;
       }
     }
